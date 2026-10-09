@@ -1,7 +1,7 @@
 /** learning_admission (2026-10-09): mode parsing, the unproven rule, and the exploration slot. */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { admissionMode, applyAdmission, isUnproven, SHADOW_AFTER_OFFERS, SHADOW_AFTER_OFFERS_NO_SIGNAL } from '../src/learning_admission.js';
+import { admissionMode, applyAdmission, isUnproven, SHADOW_AFTER_OFFERS, SHADOW_AFTER_OFFERS_NO_SIGNAL, componentVerdict, componentRendersThisTurn, componentMetricKey, COMPONENT_MIN_TURNS } from '../src/learning_admission.js';
 
 const ev = (o: Partial<{ offeredCount: number; successCount: number; failureCount: number; truthPass: number; truthFail: number; maturity: string; name: string }>) =>
   ({ offeredCount: 0, successCount: 0, failureCount: 0, truthPass: 0, truthFail: 0, maturity: 'draft', name: 'x', ...o }) as never;
@@ -38,4 +38,20 @@ test('applyAdmission: observe shows all but reports hidden; gate hides unproven 
   assert.deepEqual(g1.shown, [a, c, d]); assert.equal(g1.explored, c);
   const none = applyAdmission([a, d], 'gate', 7);
   assert.deepEqual(none.shown, [a, d]); assert.deepEqual(none.hidden, []); assert.equal(none.explored, null);
+});
+
+test('componentVerdict: insufficient until both sides have enough judged turns; shadow when shown trails unshown by the margin', () => {
+  assert.equal(componentVerdict({ shownPass: 5, shownFail: 10, unshownPass: 30, unshownFail: 2 }), 'insufficient');
+  const n = COMPONENT_MIN_TURNS;
+  assert.equal(componentVerdict({ shownPass: n * 0.5, shownFail: n * 0.5, unshownPass: n * 0.9, unshownFail: n * 0.1 }), 'shadow', 'shown 50% vs unshown 90%');
+  assert.equal(componentVerdict({ shownPass: n * 0.85, shownFail: n * 0.15, unshownPass: n * 0.9, unshownFail: n * 0.1 }), 'ok', 'within the margin');
+  assert.equal(componentVerdict({ shownPass: n, shownFail: 0, unshownPass: n * 0.5, unshownFail: n * 0.5 }), 'ok', 'shown better');
+});
+
+test('componentRendersThisTurn: shadowed components render only on the exploration cadence in gate mode', () => {
+  assert.equal(componentRendersThisTurn('ok', 'gate', 3), true);
+  assert.equal(componentRendersThisTurn('shadow', 'observe', 3), true);
+  assert.equal(componentRendersThisTurn('shadow', 'gate', 3), false);
+  assert.equal(componentRendersThisTurn('shadow', 'gate', 4), true);
+  assert.equal(componentMetricKey('replay', true, false), 'admission.comp.replay.shown.fail');
 });

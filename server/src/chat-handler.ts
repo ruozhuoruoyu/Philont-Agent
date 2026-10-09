@@ -338,7 +338,7 @@ import { userAsksProgressStatus, statusQuestionGateReason } from './status_quest
 import { tokenOfTargetRef, ownerMentionedToken, OWNER_RECENT_USER_WINDOW_MS, OWNER_RECENT_ASSISTANT_WINDOW_MS } from './owner_recent.js';
 import { artifactReadbackEnabled, checkTurnArtifacts, renderReadbackDirective } from './artifact_readback.js';
 import { detectOwnerVerdict, renderRejectionDirective, OWNER_VERDICT_WINDOW_MS } from './owner_verdict.js';
-import { admissionMode, applyAdmission } from './learning_admission.js';
+import { admissionMode, applyAdmission, componentVerdict, componentRendersThisTurn, componentMetricKey, LEARNING_COMPONENTS, type LearningComponent } from './learning_admission.js';
 
 /**
  * What the previous turn of a session ended with — the half of the owner-verdict loop that the next
@@ -358,6 +358,17 @@ interface ShownArtifacts {
   skills: string[];
   playbooks: string[];
   ruleIds: number[];
+  /** Which injecting components actually rendered this turn (component-level gate). */
+  components: LearningComponent[];
+}
+/** Read a component's shown/unshown pass-fail tallies from the metrics store. */
+function componentTally(c: LearningComponent) {
+  return {
+    shownPass: memory.metrics.get(componentMetricKey(c, true, true)),
+    shownFail: memory.metrics.get(componentMetricKey(c, true, false)),
+    unshownPass: memory.metrics.get(componentMetricKey(c, false, true)),
+    unshownFail: memory.metrics.get(componentMetricKey(c, false, false)),
+  };
 }
 /** Per-session counter that rotates the admission exploration slot (learning_admission.applyAdmission). */
 const admissionExploreTick = new Map<string, number>();
@@ -392,6 +403,9 @@ export function creditTurnTruth(sessionId: string, passed: boolean, source: stri
     if (names.length) memory.skills.recordTruthVerdict(names, passed);
     if (!passed) for (const id of shown.ruleIds) { try { memory.routingRules.recordRuleOutcome(id, false); } catch { /* bookkeeping */ } }
     memory.metrics.increment(`admission.credit.${passed ? 'pass' : 'fail'}.${source}`, names.length + (passed ? 0 : shown.ruleIds.length));
+    // Component-level tallies: every component is credited on every judged turn, as shown or as unshown.
+    const rendered = new Set(shown.components ?? []);
+    for (const c of LEARNING_COMPONENTS) memory.metrics.increment(componentMetricKey(c, rendered.has(c), passed));
   } catch (e) {
     console.warn('[admission] credit failed, ignored:', (e as Error)?.message);
   }
@@ -7057,8 +7071,14 @@ export function buildMemoryPrefix(recallQuery: string, signalBus?: TurnSignalBus
   const admSkills = applyAdmission(positivesAll, admMode, admTick);
   if (admSkills.hidden.length) memory.metrics.increment(`admission.skills.${admMode === 'gate' ? 'hidden' : 'would_hide'}`, admSkills.hidden.length);
   if (admSkills.explored) memory.metrics.increment('admission.skills.explored');
-  const positives = admSkills.shown;
-  if (signalBus) signalBus.offeredSkills = positives.map((s) => s.name);
+  const compSkills = componentVerdict(componentTally('skills'));
+  if (compSkills === 'shadow') memory.metrics.increment(admMode === 'gate' ? 'admission.comp.skills.shadowed' : 'admission.comp.skills.would_shadow');
+  const positives = componentRendersThisTurn(compSkills, admMode, admTick) ? admSkills.shown : [];
+  if (signalBus) {
+    signalBus.offeredSkills = positives.map((s) => s.name);
+    signalBus.shownComponents = signalBus.shownComponents ?? [];
+    if (positives.length > 0) signalBus.shownComponents.push('skills');
+  }
   if (positives.length > 0) {
     // SKILL FUNNEL VISIBILITY (2026-07-14). Measured over 7 days / 462 turns: 64 skills, use_skill called
     // 10 times, validated=0, draft pinned at exactly the prune cap (40). The maturity ladder's ONLY rung is
@@ -7163,7 +7183,10 @@ export function buildMemoryPrefix(recallQuery: string, signalBus?: TurnSignalBus
   const admPb = applyAdmission(playbooks, admMode, admTick + 1);
   if (admPb.hidden.length) memory.metrics.increment(`admission.playbooks.${admMode === 'gate' ? 'hidden' : 'would_hide'}`, admPb.hidden.length);
   if (admPb.explored) memory.metrics.increment('admission.playbooks.explored');
-  playbooks = admPb.shown;
+  const compPb = componentVerdict(componentTally('playbooks'));
+  if (compPb === 'shadow') memory.metrics.increment(admMode === 'gate' ? 'admission.comp.playbooks.shadowed' : 'admission.comp.playbooks.would_shadow');
+  playbooks = componentRendersThisTurn(compPb, admMode, admTick) ? admPb.shown : [];
+  if (signalBus && playbooks.length > 0) { signalBus.shownComponents = signalBus.shownComponents ?? []; signalBus.shownComponents.push('playbooks'); }
   admissionExploreTick.set('skills', admTick + 1);
   // 2026-09-20: what was SHOWN, for the two edges playbooks never had — contradiction at turn close
   // (offeredPlaybooks) and disuse retirement (offered_count; see retireStalePlaybooks on the idle tick).
@@ -7204,12 +7227,15 @@ export function buildMemoryPrefix(recallQuery: string, signalBus?: TurnSignalBus
   // Rendered compactly: K=3, one line per case. This is a prompt-side coupling; the measurement that
   // decides whether it stays is scripts/learning-ab.ts with the flag on/off, two runs each.
   const replayMode = caseReplayMode();
-  if (replayMode !== 'off' && recallQuery) {
+  const compReplay = replayMode !== 'off' ? componentVerdict(componentTally('replay')) : 'insufficient';
+  if (compReplay === 'shadow') memory.metrics.increment(admMode === 'gate' ? 'admission.comp.replay.shadowed' : 'admission.comp.replay.would_shadow');
+  if (replayMode !== 'off' && recallQuery && componentRendersThisTurn(compReplay, admMode, admTick)) {
     try {
       const wins = memory.cases.search(recallQuery, { k: 3, verdicts: ['success'] });
       const losses = replayMode === 'all' ? memory.cases.search(recallQuery, { k: 2, verdicts: ['failure'] }) : [];
       if (wins.length > 0 || losses.length > 0) {
         memory.metrics.increment('case.replay.turns');
+        if (signalBus) { signalBus.shownComponents = signalBus.shownComponents ?? []; signalBus.shownComponents.push('replay'); }
         lines.push('');
         if (wins.length > 0) {
           lines.push('## Earlier successful runs of similar tasks (verified) — what was actually run');
@@ -7585,9 +7611,11 @@ export function buildMemoryPrefix(recallQuery: string, signalBus?: TurnSignalBus
           ? trimmed.map((t) => `${t.title}(-${t.cut})`).join(', ')
           : 'blunt tail cut (no trimmable sections)'),
     );
+    memory.metrics.increment('prefix.chars', text.length + ledgerTail.length); memory.metrics.increment('prefix.turns');
     return text + ledgerTail;
   }
   console.log(`[memory-prefix] size=${raw.length} chars`);
+  memory.metrics.increment('prefix.chars', raw.length + ledgerTail.length); memory.metrics.increment('prefix.turns');
   return raw + ledgerTail;
 }
 
@@ -9979,7 +10007,7 @@ export async function handleChatSend(
       sessionId,
       String((result.outcome as { text?: unknown }).text ?? '').slice(0, 1200),
       signalBus.honesty !== undefined,
-      { skills: signalBus.offeredSkills ?? [], playbooks: (signalBus.offeredPlaybooks ?? []).map((p) => p.name), ruleIds: [...(signalBus.activeRuleIds ?? [])] },
+      { skills: signalBus.offeredSkills ?? [], playbooks: (signalBus.offeredPlaybooks ?? []).map((p) => p.name), ruleIds: [...(signalBus.activeRuleIds ?? [])], components: [...(signalBus.shownComponents ?? [])] },
     );
 
     // Phase 12 cont (2026-05-17): scheduled sessions automatically capture the current turn outcome to
@@ -12630,6 +12658,8 @@ interface TurnSignalBus {
   offeredPlaybooks?: Array<{ name: string; signature: string | null }>;
   /** 2026-10-09 (learning_admission): names of the skills the skill index offered this turn. */
   offeredSkills?: string[];
+  /** 2026-10-09 (learning_admission): injecting components that rendered this turn (skills / playbooks / replay). */
+  shownComponents?: LearningComponent[];
   /** 2026-09-21: the owner asked how things stand; execute/write tools are refused this turn (status_question.ts). */
   statusQuestionTurn?: boolean;
   statusQuestionText?: string;

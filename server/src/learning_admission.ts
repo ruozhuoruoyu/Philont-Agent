@@ -71,3 +71,46 @@ export function applyAdmission<T extends Evidence>(items: readonly T[], mode: Ad
   const hiddenSet = new Set(unproven.filter((s) => s !== explored));
   return { shown: items.filter((s) => !hiddenSet.has(s)), hidden: [...hiddenSet], explored };
 }
+
+/**
+ * Component-level gate (RRSI's pruning of a *component* with no recent gain), 2026-10-09. The artifact rule
+ * above cannot reach a mechanism that injects fresh content every turn — trajectory replay drove ConvStream
+ * t1/t2 from 100% to 0% (philont §3m) and no single case would ever collect eight showings. So each
+ * injecting component (skill index, playbooks, case replay) also carries two pass/fail tallies from the
+ * same true signals: turns in which it was shown and turns in which it was not. The stream itself supplies
+ * the counterfactual (a component is shown only when something matched). Once both sides have
+ * COMPONENT_MIN_TURNS judged turns and the shown side's pass rate trails the unshown side's by more than
+ * COMPONENT_MARGIN, the component is shadowed: in `gate` mode it renders only every COMPONENT_EXPLORE_EVERY
+ * turns, so it can still earn its way back.
+ */
+export const LEARNING_COMPONENTS = ['skills', 'playbooks', 'replay'] as const;
+export type LearningComponent = (typeof LEARNING_COMPONENTS)[number];
+export const COMPONENT_MIN_TURNS = 20;
+export const COMPONENT_MARGIN = 0.10;
+export const COMPONENT_EXPLORE_EVERY = 4;
+
+export interface ComponentTally {
+  shownPass: number;
+  shownFail: number;
+  unshownPass: number;
+  unshownFail: number;
+}
+
+export function componentVerdict(t: ComponentTally): 'ok' | 'shadow' | 'insufficient' {
+  const shownN = t.shownPass + t.shownFail;
+  const unshownN = t.unshownPass + t.unshownFail;
+  if (shownN < COMPONENT_MIN_TURNS || unshownN < COMPONENT_MIN_TURNS) return 'insufficient';
+  const shownRate = t.shownPass / shownN;
+  const unshownRate = t.unshownPass / unshownN;
+  return shownRate < unshownRate - COMPONENT_MARGIN ? 'shadow' : 'ok';
+}
+
+/** Should a shadowed component render this turn? Only on the exploration cadence. */
+export function componentRendersThisTurn(verdict: 'ok' | 'shadow' | 'insufficient', mode: AdmissionMode, tick: number): boolean {
+  if (verdict !== 'shadow' || mode !== 'gate') return true;
+  return Math.abs(tick) % COMPONENT_EXPLORE_EVERY === 0;
+}
+
+export function componentMetricKey(c: LearningComponent, shown: boolean, passed: boolean): string {
+  return `admission.comp.${c}.${shown ? 'shown' : 'unshown'}.${passed ? 'pass' : 'fail'}`;
+}
