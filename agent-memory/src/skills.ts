@@ -54,6 +54,9 @@ interface SkillRow {
   offered_count: number | null;
   /** v41: of those showings, how many were relevance matches rather than fallback rotation. */
   matched_count: number | null;
+  /** v53: true-signal credit while shown (owner verdict / acceptance check); learning_admission reads these. */
+  truth_pass: number | null;
+  truth_fail: number | null;
   last_used_at: number | null;
   created_at: number;
   success_count: number;
@@ -127,6 +130,8 @@ function rowToSkill(row: SkillRow): Skill {
     useCount: row.use_count,
     offeredCount: row.offered_count ?? 0,
     matchedCount: row.matched_count ?? 0,
+    truthPass: row.truth_pass ?? 0,
+    truthFail: row.truth_fail ?? 0,
     lastUsedAt: row.last_used_at,
     createdAt: row.created_at,
     successCount: row.success_count,
@@ -232,6 +237,8 @@ export class SkillStore extends EventEmitter {
       whenToUse,
       offeredCount: 0,
       matchedCount: 0,
+      truthPass: 0,
+      truthFail: 0,
       triggerKeywords: input.triggerKeywords,
       actionTemplate: input.actionTemplate,
       useCount: 0,
@@ -902,6 +909,24 @@ export class SkillStore extends EventEmitter {
       retired.push(skill.name);
     }
     return { retired };
+  }
+
+  /**
+   * 2026-10-09 (learning_admission): credit the artifacts that were SHOWN in a turn with a true signal about
+   * that turn — the owner's verdict on the reply, or an acceptance check's first result. Unlike
+   * recordSkillOutcome this does not touch the maturity ladder (the signal is about the turn, not about a
+   * use_skill call); it feeds the admission gate: shown often with no true positive → shadow.
+   */
+  recordTruthVerdict(names: readonly string[], passed: boolean): void {
+    if (!names.length) return;
+    try {
+      const col = passed ? 'truth_pass' : 'truth_fail';
+      const stmt = this.db.prepare<[string]>(`UPDATE memory_skills SET ${col} = ${col} + 1 WHERE name = ?`);
+      const tx = this.db.transaction((ns: readonly string[]) => { for (const n of ns) stmt.run(n); });
+      tx(names);
+    } catch {
+      // Bookkeeping must never break the turn.
+    }
   }
 
   recordSkillsOffered(names: string[], matchedNames: readonly string[] = []): void {

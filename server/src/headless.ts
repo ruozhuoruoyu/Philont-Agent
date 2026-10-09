@@ -31,6 +31,7 @@ import { safeSessionId } from './safe_session_id.js';
 import { runAcceptance, repairPrompt, diagnoseAcceptance, type AcceptanceResult } from './acceptance_check.js';
 import { distilPrompt, parseRules, renderConventions, MAX_RULES_SHOWN } from './acceptance_rules.js';
 import { callAuxLLM } from '@agent/tools';
+import { checkLeakage, leakageCheckEnabled } from '@agent/memory';
 
 // ── argv parsing ─────────────────────────────────────────────────────────────
 
@@ -338,6 +339,8 @@ async function run(): Promise<RunResult> {
     logLine('acceptance', `check #1: ${check.passed ? 'PASS' : 'FAIL'} exit=${check.exitCode} timedOut=${check.timedOut}`);
     const firstCheck = check;
     let firstFailing: string[] = [];
+    // 2026-10-09 (learning_admission): the first check is a true signal about the artifacts the task prompt carried.
+    try { const n = ch.creditTurnTruth(sessionId, firstCheck.passed, 'acceptance_cmd'); if (n) logLine('admission', `credited ${n} shown artifact(s) with first check ${firstCheck.passed ? 'PASS' : 'FAIL'}`); } catch (e) { logLine('warn', `admission credit failed: ${String(e)}`); }
     while (!check.passed && acceptance.repairs < acceptanceRepairs && lastOutcome.outcomeType !== 'error') {
       acceptance.repairs++;
       const failing = await diagnoseAcceptance(acceptanceCmd, check, acceptanceTimeoutSec * 1000);
@@ -361,6 +364,12 @@ async function run(): Promise<RunResult> {
           const text = await callAuxLLM({ system: 'You write environment conventions for an autonomous agent. Output only the requested lines.', user: distilPrompt(taskText, firstFailing, firstCheck.output), maxTokens: 400, fallbackToMain: true });
           const rules = parseRules(text);
           for (const rule of rules) {
+            // 2026-10-09 leakage critic: a rule may name what the CHECK demands (the convention itself, allowlisted
+            // from the failing clauses) but not this task's own literals (artifact_leakage.ts).
+            if (leakageCheckEnabled()) {
+              const leak = checkLeakage(rule, [taskText], firstFailing);
+              if (leak.leaky) { logLine('conventions', `skipped leaky rule (${leak.hits.join(', ')}): ${rule.slice(0, 120)}`); ch.memory.metrics.increment('conventions.leaky_skipped'); continue; }
+            }
             const rec = ch.memory.conventions.record({ envKey, rule, source: firstFailing.slice(0, 3).join(' ; ') || firstCheck.output.slice(-300), trigger: taskText });
             if (rec) acceptance.conventions.learned++;
           }

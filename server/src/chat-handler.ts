@@ -338,6 +338,7 @@ import { userAsksProgressStatus, statusQuestionGateReason } from './status_quest
 import { tokenOfTargetRef, ownerMentionedToken, OWNER_RECENT_USER_WINDOW_MS, OWNER_RECENT_ASSISTANT_WINDOW_MS } from './owner_recent.js';
 import { artifactReadbackEnabled, checkTurnArtifacts, renderReadbackDirective } from './artifact_readback.js';
 import { detectOwnerVerdict, renderRejectionDirective, OWNER_VERDICT_WINDOW_MS } from './owner_verdict.js';
+import { admissionMode, applyAdmission } from './learning_admission.js';
 
 /**
  * What the previous turn of a session ended with — the half of the owner-verdict loop that the next
@@ -350,7 +351,16 @@ interface LastTurnSummary {
   honestyFired: boolean;
   judgeOutcome?: string;
   caseId?: string | null;
+  /** 2026-10-09 (learning_admission): the learned artifacts the turn's prompt carried — what a verdict on the reply is evidence about. */
+  shown?: ShownArtifacts;
 }
+interface ShownArtifacts {
+  skills: string[];
+  playbooks: string[];
+  ruleIds: number[];
+}
+/** Per-session counter that rotates the admission exploration slot (learning_admission.applyAdmission). */
+const admissionExploreTick = new Map<string, number>();
 const lastTurnSummary = new Map<string, LastTurnSummary>();
 /**
  * Tools whose input is kept on the turn ledger (http / deep_explore / shell since 2026-05-17 for trace
@@ -358,12 +368,34 @@ const lastTurnSummary = new Map<string, LastTurnSummary>();
  * else stays name-only — bloat and privacy, see InTurnToolRecord.toolInput.
  */
 const TOOL_INPUT_RETAINED: ReadonlySet<string> = new Set(['http', 'deep_explore', 'shell', 'writeFile', 'patch', 'appendJournal', 'downloadFile', 'moveFile', 'deleteFile']);
-function noteTurnClosed(sessionId: string, replyExcerpt: string, honestyFired: boolean): void {
+function noteTurnClosed(sessionId: string, replyExcerpt: string, honestyFired: boolean, shown?: ShownArtifacts): void {
   const prev = lastTurnSummary.get(sessionId);
   const now = Date.now();
   // A judge verdict that landed seconds before the close belongs to this turn; anything older does not.
   const carry = prev && now - prev.ts < 60_000 ? { judgeOutcome: prev.judgeOutcome, caseId: prev.caseId } : {};
-  lastTurnSummary.set(sessionId, { ts: now, replyExcerpt, honestyFired, ...carry });
+  lastTurnSummary.set(sessionId, { ts: now, replyExcerpt, honestyFired, shown, ...carry });
+}
+
+/**
+ * 2026-10-09 (learning_admission): credit the artifacts shown in a session's last turn with a true signal
+ * about that turn — an owner verdict (chat) or an acceptance check's first result (headless). Skills and
+ * playbooks get truth_pass / truth_fail; a routing rule gets a failure outcome on a negative only (a clean
+ * turn is already credited to rules at turn close, and the rule machine must not be double-fed).
+ * Returns how many artifacts were credited. Exported for headless.ts.
+ */
+export function creditTurnTruth(sessionId: string, passed: boolean, source: string): number {
+  const last = lastTurnSummary.get(sessionId);
+  const shown = last?.shown;
+  if (!shown) return 0;
+  const names = [...shown.skills, ...shown.playbooks];
+  try {
+    if (names.length) memory.skills.recordTruthVerdict(names, passed);
+    if (!passed) for (const id of shown.ruleIds) { try { memory.routingRules.recordRuleOutcome(id, false); } catch { /* bookkeeping */ } }
+    memory.metrics.increment(`admission.credit.${passed ? 'pass' : 'fail'}.${source}`, names.length + (passed ? 0 : shown.ruleIds.length));
+  } catch (e) {
+    console.warn('[admission] credit failed, ignored:', (e as Error)?.message);
+  }
+  return names.length + shown.ruleIds.length;
 }
 function noteTurnJudged(sessionId: string, judgeOutcome: string, caseId: string | null): void {
   const prev = lastTurnSummary.get(sessionId);
@@ -7014,9 +7046,19 @@ export function buildMemoryPrefix(recallQuery: string, signalBus?: TurnSignalBus
     .untestedDraftsForExploration(POSITIVE_CAP + 1)
     .filter((s) => !META_SKILL_NAMES.has(s.name) && !rankedWithAux.some((r) => r.name === s.name))
     .slice(0, 1);
-  const positives = explore.length > 0
+  const positivesAll = explore.length > 0
     ? [...rankedWithAux.slice(0, Math.max(0, POSITIVE_CAP - 1)), ...explore]
     : rankedWithAux;
+  // 2026-10-09 learning admission (learning_admission.ts): an artifact shown many times without ever sitting
+  // in a turn with a true positive signal is unproven; in `gate` mode it is not offered except through one
+  // rotating exploration slot. `observe` (default) only counts what gate would hide.
+  const admMode = admissionMode();
+  const admTick = admissionExploreTick.get('skills') ?? 0;
+  const admSkills = applyAdmission(positivesAll, admMode, admTick);
+  if (admSkills.hidden.length) memory.metrics.increment(`admission.skills.${admMode === 'gate' ? 'hidden' : 'would_hide'}`, admSkills.hidden.length);
+  if (admSkills.explored) memory.metrics.increment('admission.skills.explored');
+  const positives = admSkills.shown;
+  if (signalBus) signalBus.offeredSkills = positives.map((s) => s.name);
   if (positives.length > 0) {
     // SKILL FUNNEL VISIBILITY (2026-07-14). Measured over 7 days / 462 turns: 64 skills, use_skill called
     // 10 times, validated=0, draft pinned at exactly the prune cap (40). The maturity ladder's ONLY rung is
@@ -7111,12 +7153,18 @@ export function buildMemoryPrefix(recallQuery: string, signalBus?: TurnSignalBus
   // P1: lessons cap 5 (OFF) → 3 (ON). When ON, partition the shared relevance-ranked playbook superset.
   const LESSON_CAP = relevanceOn ? 3 : PLAYBOOK_TOP_N;
   const failureNames = new Set(failurePlaybooks.map((p) => p.name));
-  const playbooks = relevanceOn
+  let playbooks = relevanceOn
     ? pbSel!.filter((p) => !failureNames.has(p.name)).slice(0, LESSON_CAP)
     : memory.skills
         .listByMaturity('playbook', PLAYBOOK_TOP_N + failurePlaybooks.length)
         .filter((p) => !failureNames.has(p.name))
         .slice(0, PLAYBOOK_TOP_N);
+  // 2026-10-09 learning admission for playbooks (same rule as skills, see above).
+  const admPb = applyAdmission(playbooks, admMode, admTick + 1);
+  if (admPb.hidden.length) memory.metrics.increment(`admission.playbooks.${admMode === 'gate' ? 'hidden' : 'would_hide'}`, admPb.hidden.length);
+  if (admPb.explored) memory.metrics.increment('admission.playbooks.explored');
+  playbooks = admPb.shown;
+  admissionExploreTick.set('skills', admTick + 1);
   // 2026-09-20: what was SHOWN, for the two edges playbooks never had — contradiction at turn close
   // (offeredPlaybooks) and disuse retirement (offered_count; see retireStalePlaybooks on the idle tick).
   {
@@ -9931,6 +9979,7 @@ export async function handleChatSend(
       sessionId,
       String((result.outcome as { text?: unknown }).text ?? '').slice(0, 1200),
       signalBus.honesty !== undefined,
+      { skills: signalBus.offeredSkills ?? [], playbooks: (signalBus.offeredPlaybooks ?? []).map((p) => p.name), ruleIds: [...(signalBus.activeRuleIds ?? [])] },
     );
 
     // Phase 12 cont (2026-05-17): scheduled sessions automatically capture the current turn outcome to
@@ -10377,6 +10426,8 @@ async function handleChatSendInner(
         if (last.caseId) {
           try { memory.cases.setOwnerVerdict(last.caseId, det.verdict); } catch { /* bookkeeping only */ }
         }
+        // 2026-10-09: the owner's verdict is also evidence about the artifacts that turn's prompt carried.
+        creditTurnTruth(sessionId, det.verdict === 'accepted', 'owner');
         recordControllerFire('owner_verdict');
         internalAudit.append('self_domain_write', {
           source: 'owner_verdict',
@@ -12577,6 +12628,8 @@ interface TurnSignalBus {
    * contradicted (skill maturity: three in a row retire it).
    */
   offeredPlaybooks?: Array<{ name: string; signature: string | null }>;
+  /** 2026-10-09 (learning_admission): names of the skills the skill index offered this turn. */
+  offeredSkills?: string[];
   /** 2026-09-21: the owner asked how things stand; execute/write tools are refused this turn (status_question.ts). */
   statusQuestionTurn?: boolean;
   statusQuestionText?: string;

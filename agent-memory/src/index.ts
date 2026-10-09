@@ -49,6 +49,8 @@ export { MemoryStore } from './store.js';
 export { DeferredPushStore } from './deferred_pushes.js';
 export { CaseStore, CASE_RETAIN_MAX, renderCaseTrajectory } from './cases.js';
 export { ConventionStore, CONVENTION_RETAIN_MAX_PER_ENV, CONVENTION_RETIRE_MARGIN } from './conventions.js';
+export { checkLeakage, extractTaskSpecifics, leakageCheckEnabled } from './artifact_leakage.js';
+export type { LeakageResult } from './artifact_leakage.js';
 export type { Convention, ConventionInput, ConventionMatch } from './conventions.js';
 export type { Case, CaseInput, CaseMatch, CaseToolStep, CaseVerdict } from './cases.js';
 export type { DeferredPush, DeferredPushSeverity, DeferredPushExpirySummary, FoldedReports } from './deferred_pushes.js';

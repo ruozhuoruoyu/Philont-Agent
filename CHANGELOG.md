@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added (2026-10-09 — learning admission, after RRSI)
+- **Learning admission** (`learning_admission.ts`, `PHILONT_LEARNING_ADMISSION=off|observe|gate`, default observe): RRSI's selection side (arXiv 2609.24972) on the truth signals the conversation now has. The skills, playbooks and routing rules a turn's prompt carried are credited with the owner's verdict on the reply or a headless acceptance check's first result (`creditTurnTruth`; schema v53 `memory_skills.truth_pass/truth_fail`). An artifact shown ≥ 8 times with no positive signal and a negative one — or ≥ 20 times with no signal — is unproven; `gate` keeps it out of the prompt except through one rotating exploration slot, `observe` only counts (`admission.*.would_hide`). Nothing is deleted; the maturity ladder, disuse retirement and routing decay are unchanged.
+- **Leakage critic** (`artifact_leakage.ts`, `PHILONT_LEARN_LEAKAGE_CHECK`, default on): a new skill that repeats the session's task-specific literals (paths, ids, emails, quoted names, long numbers) is skipped and counted (`reflector.leaky_skipped`); a distilled acceptance convention is skipped unless the literal is the one the failing check demands.
+
 ### Fixed (2026-10-09 — a day's production log on glm5.3-flash-b30t)
 
 - **GLM thinking was never on the wire.** `glm*` resolved to the empty OpenAI-compat profile, so the

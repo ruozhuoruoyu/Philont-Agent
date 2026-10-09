@@ -193,6 +193,9 @@ export interface Skill {
   offeredCount: number;
   /** v41: of those showings, how many were relevance matches rather than global-fallback rotation. */
   matchedCount: number;
+  /** v53: true-signal credit collected while shown (owner verdict / acceptance first check). Optional for fixtures; rows always carry it. */
+  truthPass?: number;
+  truthFail?: number;
   /** Most recent use time */
   lastUsedAt: number | null;
   createdAt: number;
