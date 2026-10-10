@@ -24,8 +24,14 @@ export type AdmissionMode = 'off' | 'observe' | 'gate';
 
 /** Showings before an artifact without a true positive is considered unproven. */
 export const SHADOW_AFTER_OFFERS = 8;
-/** Showings after which an artifact with NO signal at all (never shown in a judged turn) is still unproven. */
-export const SHADOW_AFTER_OFFERS_NO_SIGNAL = 20;
+/**
+ * Kept for the record, no longer used (exp 118, 2026-10-10): the first version also called an artifact unproven
+ * after this many showings with NO signal at all. On ConvStream without an acceptance signal that hid 376 skill
+ * offers in 100 turns and dropped stock philont from 98/84 to 91/65 (t1/t2 100% → 50/43%) — absence of
+ * evidence was read as evidence of absence. RRSI's floor only moves on measured evidence; so does this one now:
+ * where no true signal exists the gate is inert.
+ */
+export const SHADOW_AFTER_OFFERS_NO_SIGNAL = Infinity;
 
 export function admissionMode(): AdmissionMode {
   const v = (process.env.PHILONT_LEARNING_ADMISSION ?? '').trim().toLowerCase();
@@ -38,17 +44,17 @@ type Evidence = Pick<Skill, 'offeredCount' | 'successCount' | 'failureCount' | '
 
 /**
  * Unproven = shown ≥ SHADOW_AFTER_OFFERS times, never credited by any positive signal (no linked success,
- * no true positive), and either a true negative / linked failure exists or it has been shown
- * ≥ SHADOW_AFTER_OFFERS_NO_SIGNAL times with no signal at all. Curated tiers (confirmed / stable) are never
- * unproven: they were promoted by linked outcomes, which is stronger evidence than a shown-turn verdict.
+ * no true positive), AND at least one true negative / linked failure exists. No negative, no verdict: an
+ * artifact that has only ever been shown in turns nobody judged is not unproven, it is unmeasured (exp 118).
+ * Curated tiers (confirmed / stable) are never unproven: they were promoted by linked outcomes, which is
+ * stronger evidence than a shown-turn verdict.
  */
 export function isUnproven(s: Evidence): boolean {
   if (s.maturity === 'confirmed' || s.maturity === 'stable') return false;
   if ((s.successCount ?? 0) > 0 || (s.truthPass ?? 0) > 0) return false;
   const offered = s.offeredCount ?? 0;
   if (offered < SHADOW_AFTER_OFFERS) return false;
-  const negative = (s.truthFail ?? 0) > 0 || (s.failureCount ?? 0) > 0;
-  return negative || offered >= SHADOW_AFTER_OFFERS_NO_SIGNAL;
+  return (s.truthFail ?? 0) > 0 || (s.failureCount ?? 0) > 0;
 }
 
 export interface AdmissionSplit<T> {

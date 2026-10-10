@@ -23,12 +23,12 @@ test('isUnproven: needs many showings, no positive, and a negative (or very many
   assert.equal(isUnproven(ev({ offeredCount: SHADOW_AFTER_OFFERS, truthFail: 3, truthPass: 1 })), false, 'one true positive keeps it');
   assert.equal(isUnproven(ev({ offeredCount: 50, successCount: 1 })), false, 'a linked success keeps it');
   assert.equal(isUnproven(ev({ offeredCount: SHADOW_AFTER_OFFERS })), false, 'no signal either way, not yet');
-  assert.equal(isUnproven(ev({ offeredCount: SHADOW_AFTER_OFFERS_NO_SIGNAL })), true, 'no signal after many showings');
+  assert.equal(isUnproven(ev({ offeredCount: 500 })), false, 'no signal after many showings is unmeasured, not unproven (exp 118)');
   assert.equal(isUnproven(ev({ offeredCount: 99, truthFail: 9, maturity: 'confirmed' })), false, 'confirmed is exempt');
 });
 
 test('applyAdmission: observe shows all but reports hidden; gate hides unproven except one rotating exploration slot', () => {
-  const a = ev({ name: 'a', offeredCount: 1 }); const b = ev({ name: 'b', offeredCount: 10, truthFail: 2 }); const c = ev({ name: 'c', offeredCount: 30 }); const d = ev({ name: 'd', offeredCount: 5, truthPass: 1 });
+  const a = ev({ name: 'a', offeredCount: 1 }); const b = ev({ name: 'b', offeredCount: 10, truthFail: 2 }); const c = ev({ name: 'c', offeredCount: 30, failureCount: 1 }); const d = ev({ name: 'd', offeredCount: 5, truthPass: 1 });
   const items = [a, b, c, d];
   const obs = applyAdmission(items, 'observe', 0);
   assert.deepEqual(obs.shown, items); assert.deepEqual(obs.hidden, [b, c]); assert.equal(obs.explored, null);
