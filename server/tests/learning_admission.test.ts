@@ -48,6 +48,15 @@ test('componentVerdict: insufficient until both sides have enough judged turns; 
   assert.equal(componentVerdict({ shownPass: n, shownFail: 0, unshownPass: n * 0.5, unshownFail: n * 0.5 }), 'ok', 'shown better');
 });
 
+test('componentRendersThisTurn: holdout every 5th turn while the unshown side is starved (gate only)', () => {
+  const starved = { shownPass: 30, shownFail: 5, unshownPass: 1, unshownFail: 0 };
+  assert.equal(componentRendersThisTurn('insufficient', 'gate', 5, starved), false, 'tick 5 is a holdout turn');
+  assert.equal(componentRendersThisTurn('insufficient', 'gate', 6, starved), true);
+  assert.equal(componentRendersThisTurn('insufficient', 'observe', 5, starved), true, 'observe never withholds');
+  assert.equal(componentRendersThisTurn('insufficient', 'gate', 5, { shownPass: 3, shownFail: 0, unshownPass: 0, unshownFail: 0 }), true, 'shown side not yet enough: no holdout');
+  assert.equal(componentRendersThisTurn('insufficient', 'gate', 5), true, 'no tally given: renders');
+});
+
 test('componentRendersThisTurn: shadowed components render only on the exploration cadence in gate mode', () => {
   assert.equal(componentRendersThisTurn('ok', 'gate', 3), true);
   assert.equal(componentRendersThisTurn('shadow', 'observe', 3), true);

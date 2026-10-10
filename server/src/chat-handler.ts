@@ -7071,9 +7071,11 @@ export function buildMemoryPrefix(recallQuery: string, signalBus?: TurnSignalBus
   const admSkills = applyAdmission(positivesAll, admMode, admTick);
   if (admSkills.hidden.length) memory.metrics.increment(`admission.skills.${admMode === 'gate' ? 'hidden' : 'would_hide'}`, admSkills.hidden.length);
   if (admSkills.explored) memory.metrics.increment('admission.skills.explored');
-  const compSkills = componentVerdict(componentTally('skills'));
+  const tallySkills = componentTally('skills'); const compSkills = componentVerdict(tallySkills);
   if (compSkills === 'shadow') memory.metrics.increment(admMode === 'gate' ? 'admission.comp.skills.shadowed' : 'admission.comp.skills.would_shadow');
-  const positives = componentRendersThisTurn(compSkills, admMode, admTick) ? admSkills.shown : [];
+  const rendersSkills = componentRendersThisTurn(compSkills, admMode, admTick, tallySkills);
+  if (!rendersSkills && compSkills !== 'shadow') memory.metrics.increment('admission.comp.skills.holdout');
+  const positives = rendersSkills ? admSkills.shown : [];
   if (signalBus) {
     signalBus.offeredSkills = positives.map((s) => s.name);
     signalBus.shownComponents = signalBus.shownComponents ?? [];
@@ -7183,9 +7185,11 @@ export function buildMemoryPrefix(recallQuery: string, signalBus?: TurnSignalBus
   const admPb = applyAdmission(playbooks, admMode, admTick + 1);
   if (admPb.hidden.length) memory.metrics.increment(`admission.playbooks.${admMode === 'gate' ? 'hidden' : 'would_hide'}`, admPb.hidden.length);
   if (admPb.explored) memory.metrics.increment('admission.playbooks.explored');
-  const compPb = componentVerdict(componentTally('playbooks'));
+  const tallyPb = componentTally('playbooks'); const compPb = componentVerdict(tallyPb);
   if (compPb === 'shadow') memory.metrics.increment(admMode === 'gate' ? 'admission.comp.playbooks.shadowed' : 'admission.comp.playbooks.would_shadow');
-  playbooks = componentRendersThisTurn(compPb, admMode, admTick) ? admPb.shown : [];
+  const rendersPb = componentRendersThisTurn(compPb, admMode, admTick, tallyPb);
+  if (!rendersPb && compPb !== 'shadow') memory.metrics.increment('admission.comp.playbooks.holdout');
+  playbooks = rendersPb ? admPb.shown : [];
   if (signalBus && playbooks.length > 0) { signalBus.shownComponents = signalBus.shownComponents ?? []; signalBus.shownComponents.push('playbooks'); }
   admissionExploreTick.set('skills', admTick + 1);
   // 2026-09-20: what was SHOWN, for the two edges playbooks never had — contradiction at turn close
@@ -7227,9 +7231,11 @@ export function buildMemoryPrefix(recallQuery: string, signalBus?: TurnSignalBus
   // Rendered compactly: K=3, one line per case. This is a prompt-side coupling; the measurement that
   // decides whether it stays is scripts/learning-ab.ts with the flag on/off, two runs each.
   const replayMode = caseReplayMode();
-  const compReplay = replayMode !== 'off' ? componentVerdict(componentTally('replay')) : 'insufficient';
+  const tallyReplay = componentTally('replay'); const compReplay = replayMode !== 'off' ? componentVerdict(tallyReplay) : 'insufficient';
   if (compReplay === 'shadow') memory.metrics.increment(admMode === 'gate' ? 'admission.comp.replay.shadowed' : 'admission.comp.replay.would_shadow');
-  if (replayMode !== 'off' && recallQuery && componentRendersThisTurn(compReplay, admMode, admTick)) {
+  const rendersReplay = componentRendersThisTurn(compReplay, admMode, admTick, tallyReplay);
+  if (replayMode !== 'off' && !rendersReplay && compReplay !== 'shadow') memory.metrics.increment('admission.comp.replay.holdout');
+  if (replayMode !== 'off' && recallQuery && rendersReplay) {
     try {
       const wins = memory.cases.search(recallQuery, { k: 3, verdicts: ['success'] });
       const losses = replayMode === 'all' ? memory.cases.search(recallQuery, { k: 2, verdicts: ['failure'] }) : [];

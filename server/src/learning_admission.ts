@@ -111,10 +111,32 @@ export function componentVerdict(t: ComponentTally): 'ok' | 'shadow' | 'insuffic
   return shownRate < unshownRate - COMPONENT_MARGIN ? 'shadow' : 'ok';
 }
 
-/** Should a shadowed component render this turn? Only on the exploration cadence. */
-export function componentRendersThisTurn(verdict: 'ok' | 'shadow' | 'insufficient', mode: AdmissionMode, tick: number): boolean {
-  if (verdict !== 'shadow' || mode !== 'gate') return true;
-  return Math.abs(tick) % COMPONENT_EXPLORE_EVERY === 0;
+/** In gate mode, withhold a component every Nth turn while its unshown side is starved, to build the counterfactual. */
+export const COMPONENT_HOLDOUT_EVERY = 5;
+
+/**
+ * Should a component render this turn?
+ *  - shadowed: only on the exploration cadence (every COMPONENT_EXPLORE_EVERY turns), so it can earn its way back;
+ *  - insufficient because the UNSHOWN side is starved while the shown side already has enough judged turns:
+ *    withhold every COMPONENT_HOLDOUT_EVERY-th turn (gate mode only). Exp 118 found that a component that
+ *    matches almost every task (case replay on ConvStream: 55 shown turns, 1 unshown) never acquires a
+ *    counterfactual on its own; RRSI reserves a slot for exploration for the same reason. The holdout is
+ *    the controlled ablation the stream does not provide, bounded at one turn in five.
+ */
+export function componentRendersThisTurn(
+  verdict: 'ok' | 'shadow' | 'insufficient',
+  mode: AdmissionMode,
+  tick: number,
+  tally?: ComponentTally,
+): boolean {
+  if (mode !== 'gate') return true;
+  if (verdict === 'shadow') return Math.abs(tick) % COMPONENT_EXPLORE_EVERY === 0;
+  if (verdict === 'insufficient' && tally) {
+    const shownN = tally.shownPass + tally.shownFail;
+    const unshownN = tally.unshownPass + tally.unshownFail;
+    if (shownN >= COMPONENT_MIN_TURNS && unshownN < COMPONENT_MIN_TURNS) return Math.abs(tick) % COMPONENT_HOLDOUT_EVERY !== 0;
+  }
+  return true;
 }
 
 export function componentMetricKey(c: LearningComponent, shown: boolean, passed: boolean): string {
