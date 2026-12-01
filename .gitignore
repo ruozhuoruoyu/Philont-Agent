@@ -90,3 +90,7 @@ server/output/
 !docs/**/*.png
 !web-ui/**/*.png
 !web-ui/**/*.svg
+
+# evolve/ (Python, offline RSI loop)
+__pycache__/
+*.pyc

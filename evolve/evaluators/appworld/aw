@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""`aw` - the agent's only way into AppWorld (called through philont's shell tool).
+  aw exec "<python code>"     run code in AppWorld's stateful Python environment (variables persist); prints output or traceback
+  aw exec <<'EOF' ... EOF     multi-line code from stdin (recommended)
+  aw exec -f <file.py>        code from a file
+  aw task                     print the task and the supervisor's info
+The environment service is at $AW_SOCKET."""
+import json
+import os
+import socket
+import sys
+
+
+def call(req):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(os.environ["AW_SOCKET"])
+    s.sendall((json.dumps(req) + "\n").encode())
+    data = b""
+    while not data.endswith(b"\n"):
+        c = s.recv(1 << 20)
+        if not c:
+            break
+        data += c
+    s.close()
+    return json.loads(data.decode() or "{}")
+
+
+args = sys.argv[1:]
+if not args or args[0] in ("-h", "--help"):
+    print(__doc__)
+    sys.exit(0)
+if args[0] == "task":
+    r = call({"op": "task"})
+    sup = r.get("supervisor", {})
+    print(f"My name is: {sup.get('first_name')} {sup.get('last_name')}. My personal email is {sup.get('email')} and phone number is {sup.get('phone_number')}.\nTask: {r.get('instruction')}")
+    sys.exit(0)
+if args[0] == "exec":
+    rest = args[1:]
+    if rest and rest[0] == "-f":
+        with open(rest[1]) as f:
+            code = f.read()
+    elif rest:
+        code = " ".join(rest)
+    else:
+        code = sys.stdin.read()
+    if not code.strip():
+        print("ERROR: no code given")
+        sys.exit(2)
+    r = call({"op": "exec", "code": code})
+    if not r.get("ok"):
+        print(f"ERROR: {r.get('error')}")
+        sys.exit(2)
+    print(r.get("out", "").rstrip() or "(no output)")
+    if r.get("completed"):
+        print("[task marked complete via apis.supervisor.complete_task]")
+    sys.exit(0)
+print(f"ERROR: unknown subcommand {args[0]}; use aw exec / aw task")
+sys.exit(2)

@@ -1,0 +1,160 @@
+"""Run philont (headless) on a list of AppWorld tasks: one slice of one evaluation run.
+
+Each task: load it in a private aw_server, run one philont headless session with the shell tool reaching
+AppWorld through `aw`, then score it with the unit-test checker (token-gated; never visible to the agent).
+Memory: `fresh` (a new store per task, the leaderboard protocol), `shared` (one store for the slice, learning
+online across tasks), or `frozen:<path>` (that store copied over before every task: evolve-then-freeze).
+Resumes from rows.jsonl. Ported from philosophers exp 116 run_aw.py; the task prompt is byte-identical so
+numbers stay comparable with exp 137.
+
+Env: APPWORLD_ROOT (AppWorld data dir), APPWORLD_PY (python with appworld installed).
+"""
+import argparse
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+APPWORLD_ROOT = os.environ["APPWORLD_ROOT"]
+APPWORLD_PY = os.environ["APPWORLD_PY"]
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--ids-file", required=True, help="JSON list of task ids, in run order")
+ap.add_argument("--out", required=True, help="slice directory (rows.jsonl, per-task logs)")
+ap.add_argument("--philont-dir", required=True, help="candidate checkout (server/ under it, node_modules installed)")
+ap.add_argument("--env-file", required=True, help="merged env file for this candidate")
+ap.add_argument("--memory", default="fresh", help="fresh | shared | frozen:<sqlite path>")
+ap.add_argument("--timeout", type=int, default=1200)
+A = ap.parse_args()
+
+with open(A.ids_file) as f:
+    IDS = json.load(f)
+os.makedirs(A.out, exist_ok=True)
+SANDBOX = os.path.join(A.out, "home")
+os.makedirs(SANDBOX, exist_ok=True)
+ROWS = os.path.join(A.out, "rows.jsonl")
+SOCK = os.path.join("/tmp", f"awe_{secrets.token_hex(6)}.sock")
+TOKEN = secrets.token_hex(16)
+PHILONT_SERVER = os.path.join(A.philont_dir, "server")
+
+# Byte-identical to philosophers/experiments/116-appworld/run_aw.py (exp 137 comparability).
+TASK_TMPL = ("I am your supervisor, and you are an AI Assistant whose job is to complete my day-to-day tasks fully autonomously inside AppWorld, a simulated phone/computer whose apps (spotify, venmo, gmail, phone, file_system, amazon, splitwise, simple_note, todoist) are exposed as Python APIs.\n"
+             "The ONLY way to act is the `shell` tool running the `aw` command, which executes Python in a stateful REPL (variables persist between calls):\n"
+             "  aw exec <<'EOF'\n  <python code>\n  EOF\n"
+             "  aw task            re-print this task and my personal info\n"
+             "Inside the code: apis.api_docs.show_app_descriptions(); apis.api_docs.show_api_descriptions(app_name='spotify'); apis.api_docs.show_api_doc(app_name='spotify', api_name='login') show the available apps/APIs/specs; always print() what you want to see. "
+             "Example: passwords = apis.supervisor.show_account_passwords(); token = apis.spotify.login(username='<my email>', password=<spotify password>)['access_token']; then call that app's APIs with access_token=token. Paginated APIs: loop page_index until an empty page.\n"
+             "Key instructions: act fully on your own, never ask me anything; never invent or guess values (look them up via APIs); when I omit details choose any valid value; avoid collateral damage (only do what I ask). "
+             "My personal info (credentials, addresses, cards) is in the supervisor app; 'friends/family' means my phone contacts; get the current date/time from datetime.now() or the phone app, never from your own clock; use complete day ranges for 'yesterday' etc.; 'file system' means the file_system app. "
+             "Always read an API's spec (show_api_doc) before calling it; write small chunks of code, one chunk per call; do not use readFile/writeFile or any other tool (they act on an unrelated machine).\n"
+             "You MUST finish by running apis.supervisor.complete_task(answer=...) if the task asks a question (answer = only the entity/number/value, not a sentence; numbers numeric) or apis.supervisor.complete_task() if it does not. Do not call it before the work is fully done. Then reply with a two-line report.\n\n"
+             "My name is: {first} {last}. My personal email is {email} and phone number is {phone}.\nTask: {instr}")
+
+PREFIX_RE = re.compile(r"\[memory-prefix\] size=(\d+)")
+STATE_VERIFY_RE = re.compile(r"\[state-verify\] session=\S+ holding the reply")
+
+
+def call(req, retries=30, timeout=900):
+    for _ in range(retries):
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(timeout)
+            s.connect(SOCK)
+            s.sendall((json.dumps(req) + "\n").encode())
+            d = b""
+            while not d.endswith(b"\n"):
+                c = s.recv(1 << 20)
+                if not c:
+                    break
+                d += c
+            s.close()
+            return json.loads(d.decode() or "{}")
+        except Exception:
+            time.sleep(2)
+    raise RuntimeError("aw server unreachable")
+
+
+def privileged(op, **kw):
+    return call({"op": op, "token": TOKEN, **kw})
+
+
+done = set()
+if os.path.exists(ROWS):
+    with open(ROWS) as f:
+        for line in f:
+            r = json.loads(line)
+            if not r.get("error"):
+                done.add(r["task_id"])
+
+server = subprocess.Popen([APPWORLD_PY, os.path.join(HERE, "aw_server.py"), SOCK, TOKEN], cwd=APPWORLD_ROOT,
+                          stdout=open(os.path.join(A.out, "server.log"), "a"), stderr=subprocess.STDOUT)
+shared_mem = os.path.join(A.out, "memory", "memory.sqlite")
+try:
+    for pos, tid in enumerate(IDS):
+        if tid in done:
+            continue
+        t0 = time.time()
+        row = {"task_id": tid, "pos": pos}
+        try:
+            r = privileged("load", task_id=tid, experiment=os.path.basename(A.out))
+            sup, instr = r["supervisor"], r["instruction"]
+            tdir = os.path.join(A.out, "tasks", tid)
+            ws = os.path.join(SANDBOX, "ws", tid)
+            os.makedirs(tdir, exist_ok=True)
+            os.makedirs(ws, exist_ok=True)
+            if A.memory == "shared":
+                memdb = shared_mem
+            else:
+                memdb = os.path.join(tdir, "memory", "memory.sqlite")
+            os.makedirs(os.path.dirname(memdb), exist_ok=True)
+            if A.memory.startswith("frozen:"):
+                shutil.copyfile(A.memory.split(":", 1)[1], memdb)
+            env = {**os.environ, "HOME": SANDBOX, "USERPROFILE": SANDBOX, "PHILONT_HOME": SANDBOX, "PHILONT_ROOT": SANDBOX,
+                   "PHILONT_AUTONOMOUS": "0", "TELEGRAM_ENABLED": "0", "WECHAT_ENABLED": "0", "PHILONT_MCP_BROWSER": "0",
+                   "PHILONT_ENV_FILE": os.path.abspath(A.env_file), "AW_SOCKET": SOCK,
+                   "PATH": HERE + ":" + os.environ.get("PATH", "")}
+            cmd = ["node", os.path.join(PHILONT_SERVER, "node_modules", "tsx", "dist", "cli.mjs"), os.path.join(PHILONT_SERVER, "src", "headless.ts"),
+                   "--task", TASK_TMPL.format(first=sup["first_name"], last=sup["last_name"], email=sup["email"], phone=sup["phone_number"], instr=instr),
+                   "--workspace", ws, "--output", tdir, "--timeout", str(A.timeout), "--memory-db", memdb, "--preamble", "none"]
+            p = subprocess.run(cmd, env=env, cwd=PHILONT_SERVER, capture_output=True, text=True, timeout=A.timeout + 600)
+            log = p.stdout[-200000:] + "\n" + p.stderr[-20000:]
+            with open(os.path.join(tdir, "stdout.log"), "w") as f:
+                f.write(log[-40000:])
+            res_path = os.path.join(tdir, "result.json")
+            res = json.load(open(res_path)) if os.path.exists(res_path) else {}
+            ev = privileged("evaluate")
+            st = call({"op": "state"})
+            prefixes = [int(x) for x in PREFIX_RE.findall(log)]
+            row.update({
+                "success": bool(ev.get("success")), "difficulty": ev.get("difficulty"), "num_tests": ev.get("num_tests"),
+                "fail_requirements": [f["requirement"][:120] for f in ev.get("failures", [])][:5],
+                "completed": ev.get("completed"), "steps": st.get("execs"), "outcome": res.get("outcomeType"),
+                "prefix_chars": max(prefixes) if prefixes else None,
+                "state_verify": len(STATE_VERIFY_RE.findall(log)),
+                "rate_limited": log.count(" 429 "),
+            })
+        except Exception as e:
+            row.update({"success": False, "error": str(e)[:300]})
+        row["sec"] = round(time.time() - t0, 1)
+        with open(ROWS, "a") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        print(f"[{os.path.basename(A.out)}] {tid} {'PASS' if row.get('success') else 'FAIL'} steps={row.get('steps')} {row['sec']}s {row.get('error', '')[:80]}", flush=True)
+finally:
+    try:
+        privileged("quit")
+    except Exception:
+        pass
+    try:
+        server.kill()
+    except Exception:
+        pass
+    try:
+        os.remove(SOCK)
+    except Exception:
+        pass

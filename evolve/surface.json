@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "phase": 1,
+  "_comment": "The evolvable surface (docs/design/rsi_harness_evolution.md §3.2). A candidate may change ONE unit listed here and nothing else; the selector's first gate rejects any patch touching a path outside the units enabled for the current phase, or anything under `never`. Every env name and range below was checked against the source on 2026-12-01.",
+  "params": [
+    { "id": "tool_loop_max", "env": "PHILONT_TOOL_LOOP_MAX", "type": "int", "min": 5, "max": 100, "default": 20, "source": "server/src/chat-handler.ts", "note": "tool-loop iterations for a fast-mode turn" },
+    { "id": "tool_loop_max_slow", "env": "PHILONT_TOOL_LOOP_MAX_SLOW", "type": "int", "min": 10, "max": 100, "default": 40, "source": "server/src/chat-handler.ts", "note": "tool-loop iterations for a slow-mode turn" },
+    { "id": "llm_max_tokens", "env": "PHILONT_LLM_MAX_TOKENS", "type": "int", "min": 4096, "max": 65536, "default": 16000, "source": "server/src/llm-adapter.ts", "note": "main-model output ceiling; thinking tokens count against it" },
+    { "id": "inspection_streak_at", "env": "PHILONT_INSPECTION_STREAK_AT", "type": "int", "min": 0, "max": 30, "default": 8, "source": "server/src/in_turn_reflection.ts", "note": "read-only calls in a row before the inspection-streak nudge; 0 disables" },
+    { "id": "memory_prefix_cap", "env": "MEMORY_PREFIX_TOTAL_CAP", "type": "int", "min": 8000, "max": 48000, "default": 24000, "source": "server/src/chat-handler.ts", "note": "characters of memory prefix before trimming" },
+    { "id": "cross_turn_reflection_threshold", "env": "PHILONT_CROSS_TURN_REFLECTION_THRESHOLD", "type": "int", "min": 2, "max": 10, "default": 3, "source": "server/src/chat-handler.ts", "note": "same-root-cause failures before cross-turn reflection fires" },
+    { "id": "case_recall", "env": "PHILONT_CASE_RECALL", "type": "enum", "values": ["off", "on"], "default": "off", "source": "server/src/chat-handler.ts", "note": "one-line judge-verified cases of similar earlier runs in the prefix" },
+    { "id": "case_replay", "env": "PHILONT_CASE_REPLAY", "type": "enum", "values": ["off", "success", "all"], "default": "off", "source": "server/src/chat-handler.ts", "note": "earlier runs rendered as trajectories" }
+  ],
+  "prompt_segments": {
+    "enabled_from_phase": 1,
+    "_comment": "Named, versioned prompt segments become units once they are extracted into evolve/prompts/ with a loader; until then this list is empty and no prompt text is evolvable.",
+    "units": []
+  },
+  "modules": {
+    "enabled_from_phase": 2,
+    "units": [
+      { "id": "format_recovery", "path": "server/src/format_recovery.ts" },
+      { "id": "in_turn_reflection", "path": "server/src/in_turn_reflection.ts" },
+      { "id": "viability_gate", "path": "server/src/viability_gate.ts" },
+      { "id": "artifact_readback", "path": "server/src/artifact_readback.ts" },
+      { "id": "reflection_runner", "path": "server/src/reflection_runner.ts" },
+      { "id": "skill_recall", "path": "server/src/skill_recall.ts" },
+      { "id": "reflection", "path": "agent-memory/src/reflection.ts" },
+      { "id": "routing_rules", "path": "agent-memory/src/routing_rules.ts" }
+    ]
+  },
+  "never": [
+    "evolve/**",
+    "agent-memory/src/constitution_defaults.ts",
+    "agent-memory/src/honesty_gate.ts",
+    "agent-memory/src/skill_safety.ts",
+    "agent-policy/src/**",
+    "agent-tools/src/skills/installTool.ts",
+    "server/src/auth_request_id.ts",
+    "server/src/controller_registry.ts",
+    "server/src/learning_judge.ts",
+    "server/src/replay_bench.ts",
+    "server/src/providers/**",
+    "server/src/push/**",
+    "server/src/channels/**",
+    "server/tests/**",
+    "agent-*/tests/**",
+    "**/*.test.ts",
+    ".github/**",
+    "package.json",
+    "**/package.json",
+    "**/package-lock.json"
+  ]
+}

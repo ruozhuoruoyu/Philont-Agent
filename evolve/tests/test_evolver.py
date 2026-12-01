@@ -1,0 +1,173 @@
+"""Run: python3 -m unittest discover -s evolve/tests -t .   (from the repository root)"""
+import json
+import os
+import tempfile
+import unittest
+
+from evolve.evolver import stats
+from evolve.evolver.archive import Archive
+from evolve.evolver.surface import (
+    changed_files,
+    check_candidate,
+    env_overrides,
+    load_surface,
+    matches_never,
+)
+
+REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+
+
+def diff_for(*paths: str) -> str:
+    return "\n".join(f"diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1 +1 @@\n-x\n+y" for p in paths)
+
+
+class SurfaceManifest(unittest.TestCase):
+    def setUp(self):
+        self.s = load_surface()
+
+    def test_every_param_env_exists_in_its_source_file(self):
+        # A renamed flag would silently make a candidate a no-op; the manifest must track the code.
+        for p in self.s["params"]:
+            with open(os.path.join(REPO, p["source"])) as f:
+                src = f.read()
+            self.assertIn(p["env"], src, f"{p['env']} not found in {p['source']}")
+
+    def test_every_module_path_exists_and_none_is_never_evolvable(self):
+        for u in self.s["modules"]["units"]:
+            self.assertTrue(os.path.exists(os.path.join(REPO, u["path"])), u["path"])
+            self.assertFalse(matches_never(u["path"], self.s["never"]), u["path"])
+
+    def test_param_defaults_are_inside_their_ranges(self):
+        for p in self.s["params"]:
+            if p["type"] == "int":
+                self.assertTrue(p["min"] <= p["default"] <= p["max"], p["id"])
+            else:
+                self.assertIn(p["default"], p["values"], p["id"])
+
+
+class SurfaceGate(unittest.TestCase):
+    def setUp(self):
+        self.s = load_surface()
+
+    def test_param_candidates_are_type_and_range_checked(self):
+        self.assertTrue(check_candidate({"kind": "param", "unit": "tool_loop_max", "value": 30}, self.s).ok)
+        self.assertFalse(check_candidate({"kind": "param", "unit": "tool_loop_max", "value": 500}, self.s).ok)
+        self.assertFalse(check_candidate({"kind": "param", "unit": "tool_loop_max", "value": "30"}, self.s).ok)
+        self.assertFalse(check_candidate({"kind": "param", "unit": "tool_loop_max", "value": True}, self.s).ok)
+        self.assertTrue(check_candidate({"kind": "param", "unit": "case_replay", "value": "success"}, self.s).ok)
+        self.assertFalse(check_candidate({"kind": "param", "unit": "case_replay", "value": "maybe"}, self.s).ok)
+        self.assertFalse(check_candidate({"kind": "param", "unit": "nope", "value": 1}, self.s).ok)
+
+    def test_module_units_stay_closed_until_their_phase(self):
+        c = {"kind": "diff", "unit": "format_recovery", "diff": diff_for("server/src/format_recovery.ts")}
+        self.assertFalse(check_candidate(c, self.s).ok)  # manifest is at phase 1, modules open at 2
+        self.assertTrue(check_candidate(c, {**self.s, "phase": 2}).ok)
+
+    def test_a_diff_may_touch_only_its_own_unit_and_never_the_never_list(self):
+        s2 = {**self.s, "phase": 2}
+        two = {"kind": "diff", "unit": "format_recovery", "diff": diff_for("server/src/format_recovery.ts", "server/src/viability_gate.ts")}
+        self.assertFalse(check_candidate(two, s2).ok)
+        sneaky = {"kind": "diff", "unit": "format_recovery", "diff": diff_for("server/src/format_recovery.ts", "evolve/evolver/stats.py")}
+        v = check_candidate(sneaky, s2)
+        self.assertFalse(v.ok)
+        self.assertIn("never", v.reason)
+        test_edit = {"kind": "diff", "unit": "format_recovery", "diff": diff_for("server/tests/format_recovery.test.ts")}
+        self.assertFalse(check_candidate(test_edit, s2).ok)
+
+    def test_renames_count_both_paths(self):
+        d = "diff --git a/server/src/format_recovery.ts b/server/src/other.ts\n"
+        self.assertEqual(changed_files(d), ["server/src/format_recovery.ts", "server/src/other.ts"])
+
+    def test_never_globs_match_at_root_and_nested(self):
+        never = self.s["never"]
+        self.assertTrue(matches_never("package.json", never))
+        self.assertTrue(matches_never("server/package.json", never))
+        self.assertTrue(matches_never("server/src/x.test.ts", never))
+        self.assertTrue(matches_never("evolve/surface.json", never))
+        self.assertFalse(matches_never("server/src/format_recovery.ts", never))
+
+    def test_env_overrides_only_for_param_candidates(self):
+        self.assertEqual(env_overrides({"kind": "param", "unit": "llm_max_tokens", "value": 32000}, self.s), {"PHILONT_LLM_MAX_TOKENS": "32000"})
+        self.assertEqual(env_overrides({"kind": "diff", "unit": "format_recovery", "diff": ""}, self.s), {})
+
+
+def rows(passes: dict[str, bool], difficulty: int = 2, completed: bool = True) -> dict[str, dict]:
+    return {t: {"success": ok, "difficulty": difficulty, "completed": completed} for t, ok in passes.items()}
+
+
+class Stats(unittest.TestCase):
+    def test_tgc_sgc_and_false_completion(self):
+        r = rows({"aa_1": True, "aa_2": True, "bb_1": True, "bb_2": False})
+        self.assertEqual(stats.tgc(r), 75.0)
+        self.assertEqual(stats.sgc(r), 50.0)  # scenario aa all pass, bb not
+        self.assertEqual(stats.false_completion_rate(r), 25.0)
+
+    def test_paired_counts_only_shared_tasks(self):
+        parent = rows({"a_1": True, "a_2": False, "a_3": True, "x_9": True})
+        child = rows({"a_1": True, "a_2": True, "a_3": False})
+        p = stats.paired(parent, child)
+        self.assertEqual((p.n, p.wins, p.losses), (3, 1, 1))
+        self.assertEqual(p.delta_pts, 0.0)
+
+    def test_sign_test(self):
+        self.assertAlmostEqual(stats.binom_two_sided(0, 0), 1.0)
+        self.assertAlmostEqual(stats.binom_two_sided(5, 10), 1.0)
+        self.assertLess(stats.binom_two_sided(10, 10), 0.01)
+
+    def test_noise_band_requires_two_runs(self):
+        self.assertTrue(stats.noise_band([rows({"a_1": True})]) == float("inf"))
+        band = stats.noise_band([rows({"a_1": True, "a_2": True}), rows({"a_1": True, "a_2": False})])
+        self.assertEqual(band, 50.0)
+
+    def _pair(self, wins, losses, n=100, group="2"):
+        parent = {f"t{i}_1": {"success": i < 50, "difficulty": group} for i in range(n)}
+        child = dict((k, dict(v)) for k, v in parent.items())
+        flipped_w = [f"t{i}_1" for i in range(50, 50 + wins)]
+        flipped_l = [f"t{i}_1" for i in range(0, losses)]
+        for t in flipped_w:
+            child[t]["success"] = True
+        for t in flipped_l:
+            child[t]["success"] = False
+        return stats.paired(parent, child)
+
+    def test_decide_accepts_a_clear_gain_and_rejects_inside_the_band(self):
+        good = self._pair(wins=10, losses=2)
+        self.assertTrue(stats.decide([good, good], band_pts=4.0).accept)
+        self.assertFalse(stats.decide([good, good], band_pts=9.0).accept)  # +8 pts is inside a 9-pt band
+
+    def test_decide_is_non_compensatory(self):
+        p = self._pair(wins=10, losses=2)
+        self.assertFalse(stats.decide([p], band_pts=float("inf")).accept)  # unmeasured band never accepts
+        self.assertFalse(stats.decide([p], 4.0, parent_cost=100, child_cost=200).accept)  # too costly
+        self.assertFalse(stats.decide([p], 4.0, parent_false_completion=10, child_false_completion=20).accept)
+        ratio = self._pair(wins=12, losses=7)
+        self.assertFalse(stats.decide([ratio], 4.0).accept)  # 12:7 is below 2:1 even though +5 pts
+
+    def test_decide_rejects_a_regressed_difficulty_group(self):
+        a = self._pair(wins=12, losses=0, group="1")
+        b = self._pair(wins=0, losses=4, group="3")
+        d = stats.decide([a, b], band_pts=1.0)
+        self.assertFalse(d.accept)
+        self.assertTrue(any("regressed" in r for r in d.reasons))
+
+
+class ArchiveLineage(unittest.TestCase):
+    def test_status_history_and_metaproductivity(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = Archive(os.path.join(d, "archive.jsonl"))
+            root = a.add({"kind": "param", "unit": "tool_loop_max", "value": 30}, None, "more room")
+            c1 = a.add({"kind": "param", "unit": "tool_loop_max", "value": 40}, root, "even more")
+            c2 = a.add({"kind": "param", "unit": "llm_max_tokens", "value": 32000}, root, "thinking room")
+            a.record_gate(c1, "surface", True, "ok")
+            a.record_gate(c1, "sealed", False, "inside band")
+            a.set_status(c2, "accepted")
+            self.assertEqual(a.get(c1)["status"], "rejected:sealed")
+            self.assertEqual(len(a.get(c1)["gates"]), 2)
+            self.assertEqual(a.metaproductivity(root), 0.5)  # 1 of 2 descendants accepted
+            self.assertEqual(a.metaproductivity(c2), 0.5)    # no descendants yet
+            with open(os.path.join(d, "archive.jsonl")) as f:
+                self.assertTrue(all(json.loads(l)["id"] for l in f))  # append-only history
+
+
+if __name__ == "__main__":
+    unittest.main()
