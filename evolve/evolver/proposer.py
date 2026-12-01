@@ -9,6 +9,7 @@ Evidence bundle written into the proposer's workspace:
   evidence.md    the parent's evolve-pool aggregates and a digest of every failed task
                  (checker requirements that failed, and the tail of the run's key log lines)
   archive.md     earlier candidates, what they changed, and why each was accepted or rejected
+  priors.md      what earlier controlled experiments measured (evolve/priors.md)
 Output expected: proposal.json  {"kind","unit","value"|"diff","hypothesis","predicted","support_tasks":[...]}
 """
 from __future__ import annotations
@@ -16,7 +17,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
+
+PRIORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "priors.md")
 
 KEY_LINE = re.compile(
     r"\[(tool|turn|state-verify|honesty|plan-loop|force-continue|force-start|viability|empty|announced_tool|"
@@ -24,8 +28,31 @@ KEY_LINE = re.compile(
 )
 
 
-def failure_digest(run_dir: str, max_tasks: int = 40, tail: int = 30) -> list[dict]:
-    """Failed tasks of one open-pool run, with the checker's failed requirements and the log tail."""
+def _passing_logs(run_dirs: list[str]) -> dict[str, str]:
+    """task_id -> stdout.log path of a run in which that task passed (first found)."""
+    out: dict[str, str] = {}
+    for d in run_dirs:
+        for root, _dirs, files in os.walk(d):
+            if "rows.jsonl" not in files:
+                continue
+            with open(os.path.join(root, "rows.jsonl")) as f:
+                for line in f:
+                    r = json.loads(line)
+                    log = os.path.join(root, "tasks", r["task_id"], "stdout.log")
+                    if r.get("success") and r["task_id"] not in out and os.path.exists(log):
+                        out[r["task_id"]] = log
+    return out
+
+
+def _key_lines(path: str) -> list[str]:
+    with open(path, errors="replace") as f:
+        return [l.rstrip()[:220] for l in f if KEY_LINE.search(l)]
+
+
+def failure_digest(run_dir: str, max_tasks: int = 40, tail: int = 30, contrast_dirs: list[str] | None = None) -> list[dict]:
+    """Failed tasks of one open-pool run, with the checker's failed requirements and the log tail; when the same
+    task passed in one of `contrast_dirs`, that run's key lines ride along (ModularRSI's success/failure pairing)."""
+    passing = _passing_logs(contrast_dirs or [])
     rows = []
     for root, _dirs, files in os.walk(run_dir):
         if "rows.jsonl" in files:
@@ -39,11 +66,10 @@ def failure_digest(run_dir: str, max_tasks: int = 40, tail: int = 30) -> list[di
     out = []
     for r in rows[:max_tasks]:
         log_path = os.path.join(r["_slice"], "tasks", r["task_id"], "stdout.log")
-        lines: list[str] = []
-        if os.path.exists(log_path):
-            with open(log_path, errors="replace") as f:
-                lines = [l.rstrip()[:220] for l in f if KEY_LINE.search(l)]
+        lines = _key_lines(log_path) if os.path.exists(log_path) else []
+        contrast = _key_lines(passing[r["task_id"]])[-tail:] if r["task_id"] in passing else []
         out.append({
+            "contrast_log_tail": contrast,
             "task_id": r["task_id"], "difficulty": r.get("difficulty"), "steps": r.get("steps"), "sec": r.get("sec"),
             "completed": r.get("completed"), "outcome": r.get("outcome"), "error": r.get("error"),
             "failed_requirements": r.get("fail_requirements", []), "log_tail": lines[-tail:],
@@ -70,6 +96,11 @@ def render_evidence(summary: dict, digest: list[dict], timeout: int) -> str:
             lines.append("```")
             lines.extend(d["log_tail"])
             lines.append("```")
+        if d.get("contrast_log_tail"):
+            lines.append("The SAME task passed in another run (with learned memory). Its key lines:")
+            lines.append("```")
+            lines.extend(d["contrast_log_tail"])
+            lines.append("```")
     return "\n".join(lines) + "\n"
 
 
@@ -93,12 +124,15 @@ def surface_with_current(surface: dict, parent_overrides: dict[str, str]) -> dic
     return s
 
 
-PROPOSER_TASK = """You are philont, improving your own harness. Your workspace holds three files:
-  surface.json  what you are allowed to change (phase {phase}: only the `params` list; each has a range and its current value)
-  evidence.md   how the current configuration did on the evolve pool, and a digest of every task it failed
+PROPOSER_TASK = """You are philont, improving your own harness. Your workspace holds four files:
+  priors.md     what earlier controlled experiments already measured — read it first
+  surface.json  what you are allowed to change (phase {phase}: only the `params` list; each has a range, its current
+                value, and a `protocol`: `learn-freeze` units act only through learned memory and are judged that way)
+  evidence.md   how the current configuration did on the evolve pool, a digest of every task it failed, and, where
+                the same task passed in another run, that run's key lines for contrast
   archive.md    candidates already tried and why each was accepted or rejected
 
-Read all three with readFile. Then find ONE change, inside surface.json, that would fix a failure pattern you can
+Read all four with readFile. Then find ONE change, inside surface.json, that would fix a failure pattern you can
 point to in at least TWO different failed tasks. Do not propose anything already rejected in archive.md for the
 same reason. Prefer the pattern behind the most failures. A change that cannot plausibly affect the cited failures
 is worse than no change.
@@ -121,6 +155,7 @@ def write_bundle(ws: str, surface: dict, parent_overrides: dict[str, str], summa
         f.write(render_evidence(summary, digest, timeout))
     with open(os.path.join(ws, "archive.md"), "w") as f:
         f.write(render_archive(archive_rows))
+    shutil.copyfile(PRIORS, os.path.join(ws, "priors.md"))
 
 
 def run_proposer(philont_dir: str, env_file: str, ws: str, out_dir: str, phase: int, timeout: int = 1800) -> str:

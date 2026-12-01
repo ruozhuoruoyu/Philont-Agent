@@ -11,6 +11,10 @@ Gates, in order; the first failure rejects (non-compensatory):
   support    ≥2 distinct tasks the parent really failed are cited
   review     a separate model call, blind to scores, finds that ≥2 cited tasks' logs show the mechanism the unit controls
   screen     open screen pool: the child loses at most 2 more tasks than it wins against the parent
+  code       the env the candidate sets is read by the parent's checkout (else it is a no-op)
+  protocol   a unit marked learn-freeze in surface.json acts only through memory: the child learns online over the
+             evolve pool and its frozen memory is used on the sealed pool, against the parent's learn-freeze
+             baseline; the screen gate then reads the screen tasks from the learn phase itself
   sealed     sealed pool, 2 seeds, decided by the evaluator (gain above the band, 2:1, no regressed group,
              cost and false-completion gates); this program only ever sees the decision and its aggregate reasons
 Accepted candidates stop at `accepted-pending-owner`: nothing changes the parent without `approve`.
@@ -51,13 +55,32 @@ def save_state(s: dict) -> None:
     os.replace(tmp, STATE)
 
 
-def evaluate_run(s: dict, name: str, pool_key: str, seeds: int, overrides: dict[str, str], candidate_dir: str) -> dict:
+def evaluate_run(s: dict, name: str, pool_key: str, seeds: int, overrides: dict[str, str], candidate_dir: str,
+                 protocol: str = "fresh", phase: str = "all") -> dict:
     cmd = [sys.executable, EVALUATE, "run", "--name", name, "--candidate-dir", candidate_dir, "--base-env", s["base_env"],
            "--pool", s["pools"][pool_key], "--seeds", str(seeds), "--slices", str(s.get("slices", 4)), "--timeout", str(TIMEOUT)]
+    if protocol == "learn-freeze":
+        cmd += ["--memory", "learn-freeze", "--learn-pool", s["pools"]["evolve"], "--phase", phase]
     for k, v in overrides.items():
         cmd += ["--override", f"{k}={v}"]
     p = subprocess.run(cmd, capture_output=True, text=True, check=True)
     return json.loads(p.stdout.strip().splitlines()[-1])
+
+
+def unit_of(surface: dict, candidate: dict) -> dict:
+    return next((p for p in surface.get("params", []) if p["id"] == candidate.get("unit")), {"id": candidate.get("unit")})
+
+
+def code_gate(unit: dict, parent_dir: str) -> tuple[bool, str]:
+    """The env the candidate sets must be read by the parent's code, or the candidate is a no-op that would be
+    scored as 'no effect' (e.g. a flag that exists on main but not in the parent snapshot)."""
+    src = os.path.join(parent_dir, unit.get("source", ""))
+    if not unit.get("env") or not os.path.isfile(src):
+        return False, f"{unit.get('source')} does not exist in the parent's checkout"
+    with open(src, errors="replace") as f:
+        if unit["env"] not in f.read():
+            return False, f"{unit['env']} is not read by {unit['source']} in the parent's checkout"
+    return True, f"{unit['env']} read by {unit['source']}"
 
 
 def evaluate_compare(s: dict, parent_names: list[str], child_name: str) -> dict:
@@ -102,6 +125,12 @@ def cmd_baseline(_a) -> None:
         runs["sealed"] = [f"{pid}-sealed"]
         save_state(s)
         print(json.dumps(out))
+    if "sealed_learned" not in runs:
+        out = evaluate_run(s, f"{pid}-sealed-learned", "sealed", 2, ov, s["base_dir"], "learn-freeze")
+        runs["sealed_learned"] = [f"{pid}-sealed-learned"]
+        runs["learn"] = f"{pid}-sealed-learned-learn"
+        save_state(s)
+        print(json.dumps(out))
     print(json.dumps({"parent": pid, "runs": runs}))
 
 
@@ -122,7 +151,8 @@ def cmd_step(a) -> None:
                "false_completion": round(stats.false_completion_rate(evolve_rows), 1)}
     stamp = time.strftime("%m%d-%H%M%S")
     ws = os.path.join(HOME, "proposer", stamp, "ws")
-    proposer.write_bundle(ws, surface, pov, summary, proposer.failure_digest(evolve_dir), arch.all(), TIMEOUT)
+    contrast = [os.path.join(HOME, "runs", runs["learn"])] if runs.get("learn") else []
+    proposer.write_bundle(ws, surface, pov, summary, proposer.failure_digest(evolve_dir, contrast_dirs=contrast), arch.all(), TIMEOUT)
     text = proposer.run_proposer(s["base_dir"], s["base_env"], ws, os.path.dirname(ws), int(surface.get("phase", 1)))
     prop = proposer.parse_proposal(text)
     if prop is None:
@@ -145,7 +175,12 @@ def cmd_step(a) -> None:
     if not ok:
         print(json.dumps({"result": "rejected", "id": cid, "gate": "support", "why": why}))
         return
-    unit = next((p for p in surface.get("params", []) if p["id"] == candidate.get("unit")), {"id": candidate.get("unit")})
+    unit = unit_of(surface, candidate)
+    ok, why = code_gate(unit, s["base_dir"])
+    arch.record_gate(cid, "code", ok, why)
+    if not ok:
+        print(json.dumps({"result": "rejected", "id": cid, "gate": "code", "why": why}))
+        return
     rv = review.review(prop, unit, proposer.failure_digest(evolve_dir, max_tasks=10**6), s["base_env"])
     arch.record_gate(cid, "review", rv["verdict"] == "supported", f"{rv['verdict']} ({rv['tasks_supporting']} tasks): {rv.get('reason', '')}")
     if rv["verdict"] != "supported":
@@ -157,21 +192,37 @@ def cmd_step(a) -> None:
         return
 
     child_ov = {**pov, **env_overrides(candidate, surface)}
-    evaluate_run(s, f"{cid}-screen", "screen", 1, child_ov, s["base_dir"])
-    pr = stats.paired(open_rows(runs["screen"]), open_rows(f"{cid}-screen"))
+    protocol = unit.get("protocol", "fresh")
+    if protocol == "learn-freeze":
+        if not all(k in runs for k in ("learn", "sealed_learned")):
+            sys.exit("parent lacks learn-freeze baselines (learn, sealed_learned): run `loop.py baseline`")
+        # Screen on the learn phase itself: the screen tasks are part of the learning stream, so the child's
+        # learn run already holds them — no extra runs before deciding whether the sealed phase is worth it.
+        evaluate_run(s, f"{cid}-sealed", "sealed", 2, child_ov, s["base_dir"], protocol, phase="learn")
+        with open(s["pools"]["screen"]) as f:
+            screen_ids = set(json.load(f)["task_ids"])
+        parent_learn = {t: r for t, r in open_rows(runs["learn"]).items() if t in screen_ids}
+        child_learn = {t: r for t, r in open_rows(f"{cid}-sealed-learn").items() if t in screen_ids}
+        pr = stats.paired(parent_learn, child_learn)
+        parent_sealed, child_name = runs["sealed_learned"], f"{cid}-sealed"
+    else:
+        evaluate_run(s, f"{cid}-screen", "screen", 1, child_ov, s["base_dir"])
+        pr = stats.paired(open_rows(runs["screen"]), open_rows(f"{cid}-screen"))
+        parent_sealed, child_name = runs["sealed"], f"{cid}-sealed"
     screen_ok = pr.losses - pr.wins <= 2
-    arch.record_gate(cid, "screen", screen_ok, f"{pr.wins}:{pr.losses} on {pr.n} tasks ({pr.delta_pts:+.1f} pts)")
+    arch.record_gate(cid, "screen", screen_ok, f"{pr.wins}:{pr.losses} on {pr.n} tasks ({pr.delta_pts:+.1f} pts, {protocol})")
     if not screen_ok:
         print(json.dumps({"result": "rejected", "id": cid, "gate": "screen"}))
         return
-    evaluate_run(s, f"{cid}-sealed", "sealed", 2, child_ov, s["base_dir"])
-    d = evaluate_compare(s, runs["sealed"], f"{cid}-sealed")
-    arch.record_gate(cid, "sealed", d["accept"], "; ".join(d["reasons"]))
+    evaluate_run(s, child_name, "sealed", 2, child_ov, s["base_dir"], protocol, phase="test")
+    d = evaluate_compare(s, parent_sealed, child_name)
+    arch.record_gate(cid, "sealed", d["accept"], f"{protocol}: " + "; ".join(d["reasons"]))
     if not d["accept"]:
         print(json.dumps({"result": "rejected", "id": cid, "gate": "sealed", "why": d["reasons"]}))
         return
-    arch.set_status(cid, "accepted-pending-owner", overrides=child_ov,
-                    runs={"screen": f"{cid}-screen", "sealed": [f"{cid}-sealed"]})
+    child_runs = ({"learn": f"{cid}-sealed-learn", "sealed_learned": [f"{cid}-sealed"]} if protocol == "learn-freeze"
+                  else {"screen": f"{cid}-screen", "sealed": [f"{cid}-sealed"]})
+    arch.set_status(cid, "accepted-pending-owner", overrides=child_ov, protocol=protocol, runs=child_runs)
     report = os.path.join(HOME, "reports", f"{cid}.md")
     os.makedirs(os.path.dirname(report), exist_ok=True)
     row = arch.get(cid)
@@ -191,8 +242,9 @@ def cmd_approve(a) -> None:
     if not row or row.get("status") != "accepted-pending-owner":
         sys.exit(f"{a.cid} is not waiting for approval (status={row and row.get('status')})")
     s["parent"] = {"id": a.cid, "overrides": row["overrides"]}
-    # The new parent's screen and sealed runs exist already; its evolve-pool run is made by the next baseline.
-    s["parent_runs"] = {"screen": row["runs"]["screen"], "sealed": row["runs"]["sealed"]}
+    # Only the runs made under the accepted candidate's own protocol carry over; the other protocol's baselines
+    # describe the old parent and are rebuilt by the next `baseline`.
+    s["parent_runs"] = dict(row["runs"])
     save_state(s)
     arch.set_status(a.cid, "accepted")
     print(f"parent is now {a.cid}; run `loop.py baseline` to record its evolve-pool run")

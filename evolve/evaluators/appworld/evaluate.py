@@ -1,7 +1,8 @@
 """Evaluator entry point (docs/design/rsi_harness_evolution.md §3.3).
 
   evaluate.py run     --name N --candidate-dir D --base-env E [--override K=V ...] --pool P.json
-                      [--seeds K] [--slices S] [--memory fresh|shared|frozen:<db>] [--timeout 1200]
+                      [--seeds K] [--slices S] [--memory fresh|shared|frozen:<db>|learn-freeze] [--timeout 1200]
+                      [--learn-pool OPEN.json] [--phase all|learn|test]       (learn-freeze only)
   evaluate.py compare --pool P.json --parent N1[,N2..] --child M1[,M2..] (--band PTS | --band-from N1,N2[,..])
 
 A pool file is {"name", "split", "sealed": bool, "task_ids": [...]}. Runs of a sealed pool are written
@@ -79,6 +80,89 @@ def summarize(rows: dict[str, dict], n_expected: int) -> dict:
     }
 
 
+def chunks(ids: list[str], slices: int) -> list[list[str]]:
+    """Contiguous chunks of ceil(n / slices), the partition exp 137 arm B used (offsets 0, 42, 84, 126 of 168)."""
+    per = -(-len(ids) // slices)
+    return [ids[i * per:(i + 1) * per] for i in range(slices) if ids[i * per:(i + 1) * per]]
+
+
+def memory_groups(pool: dict, slices: int) -> dict[int, list[str]]:
+    """Sealed-side partition for learn-freeze: a task uses frozen memory i where i is its position in the whole
+    split // ceil(len(split) / slices) — the same quarter-of-the-split mapping as exp 137 arm B."""
+    split = pool.get("split_ids")
+    if not split:
+        sys.exit(f"pool {pool['name']} has no split_ids; rebuild it with make_pool.py")
+    per = -(-len(split) // slices)
+    pos = {t: i for i, t in enumerate(split)}
+    groups: dict[int, list[str]] = {}
+    for t in sorted(pool["task_ids"], key=lambda t: pos[t]):
+        groups.setdefault(pos[t] // per, []).append(t)
+    return groups
+
+
+def freeze(src_db: str, dest_db: str) -> None:
+    """Checkpoint a learned store (WAL included) into one standalone file every test task starts from."""
+    import sqlite3
+    s, d = sqlite3.connect(src_db), sqlite3.connect(dest_db)
+    s.backup(d)
+    d.close()
+    s.close()
+
+
+def launch(ids: list[str], sdir: str, a, env_path: str, memory: str) -> subprocess.Popen:
+    os.makedirs(sdir, exist_ok=True)
+    ids_file = os.path.join(sdir, "ids.json")
+    with open(ids_file, "w") as f:
+        json.dump(ids, f)
+    log = open(os.path.join(sdir, "runner.log"), "a")
+    return subprocess.Popen(
+        [sys.executable, os.path.join(HERE, "run.py"), "--ids-file", ids_file, "--out", sdir,
+         "--philont-dir", a.candidate_dir, "--env-file", env_path, "--memory", memory, "--timeout", str(a.timeout)],
+        stdout=log, stderr=subprocess.STDOUT)
+
+
+def run_learn_freeze(a, pool: dict, base: str, env_path: str) -> list[dict]:
+    """Learn online over the (open) learn pool in S slices, freeze each slice's memory, then run the pool's tasks
+    with the frozen memory of their split quarter. The learn phase lives in the OPEN runs root as `<name>-learn`
+    (the proposer and the screen gate may read it); the test phase lives with the pool (sealed if the pool is)."""
+    with open(a.learn_pool) as f:
+        learn_pool = json.load(f)
+    if learn_pool.get("sealed"):
+        sys.exit("the learn pool must be open: its runs are what the evolver learns from")
+    learn_base = os.path.join(runs_root(learn_pool), f"{a.name}-learn")
+    os.makedirs(learn_base, exist_ok=True)
+    groups = memory_groups(pool, a.slices)
+    learn_chunks = chunks(list(learn_pool["task_ids"]), a.slices)
+    summaries = []
+    for seed in range(a.seeds):
+        if a.phase in ("all", "learn"):
+            procs = [launch(c, os.path.join(learn_base, f"seed{seed}", f"slice{i}"), a, env_path, "shared")
+                     for i, c in enumerate(learn_chunks)]
+            for p in procs:
+                p.wait()
+            for i in range(len(learn_chunks)):
+                mem = os.path.join(learn_base, f"seed{seed}", f"slice{i}", "memory", "memory.sqlite")
+                if os.path.exists(mem):
+                    freeze(mem, os.path.join(learn_base, f"seed{seed}", f"frozen{i}.sqlite"))
+        if a.phase in ("all", "test"):
+            procs = []
+            for i, ids in groups.items():
+                frozen = os.path.join(learn_base, f"seed{seed}", f"frozen{i}.sqlite")
+                if not os.path.exists(frozen):
+                    sys.exit(f"missing {frozen}: run the learn phase first")
+                procs.append(launch(ids, os.path.join(base, f"seed{seed}", f"slice{i}"), a, env_path, f"frozen:{frozen}"))
+            for p in procs:
+                p.wait()
+        learn_rows = load_rows(os.path.join(learn_base, f"seed{seed}"))
+        test_rows = load_rows(os.path.join(base, f"seed{seed}"))
+        s = {"learn": summarize(learn_rows, len(learn_pool["task_ids"])), "test": summarize(test_rows, len(pool["task_ids"]))}
+        if test_rows:
+            with open(os.path.join(base, f"seed{seed}", "summary.json"), "w") as f:
+                json.dump(s["test"], f)
+        summaries.append(s)
+    return summaries
+
+
 def cmd_run(a) -> None:
     with open(a.pool) as f:
         pool = json.load(f)
@@ -89,7 +173,13 @@ def cmd_run(a) -> None:
     merge_env(a.base_env, overrides, env_path)
     with open(os.path.join(base, "meta.json"), "w") as f:
         json.dump({"name": a.name, "pool": pool["name"], "candidate_dir": a.candidate_dir, "overrides": overrides,
-                   "seeds": a.seeds, "slices": a.slices, "memory": a.memory, "started": time.time()}, f)
+                   "seeds": a.seeds, "slices": a.slices, "memory": a.memory, "phase": a.phase, "started": time.time()}, f)
+    if a.memory == "learn-freeze":
+        if not a.learn_pool:
+            sys.exit("--memory learn-freeze needs --learn-pool (the open pool to learn on)")
+        out = run_learn_freeze(a, pool, base, env_path)
+        print(json.dumps({"name": a.name, "pool": pool["name"], "sealed": bool(pool.get("sealed")), "protocol": "learn-freeze", "seeds": out}, ensure_ascii=False))
+        return
     procs = []
     for seed in range(a.seeds):
         ids = list(pool["task_ids"])
@@ -161,7 +251,9 @@ def main() -> None:
     r.add_argument("--pool", required=True)
     r.add_argument("--seeds", type=int, default=1)
     r.add_argument("--slices", type=int, default=4)
-    r.add_argument("--memory", default="fresh")
+    r.add_argument("--memory", default="fresh", help="fresh | shared | frozen:<db> | learn-freeze")
+    r.add_argument("--learn-pool", help="learn-freeze: the open pool to learn on (the evolve pool)")
+    r.add_argument("--phase", default="all", choices=["all", "learn", "test"], help="learn-freeze: run one phase only")
     r.add_argument("--timeout", type=int, default=1200)
     c = sub.add_parser("compare")
     c.add_argument("--pool", required=True)

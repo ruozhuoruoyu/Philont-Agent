@@ -112,5 +112,32 @@ class MechanismReview(unittest.TestCase):
         self.assertIn("fewer than two", none_cited["reason"])
 
 
+class ContrastAndPriors(unittest.TestCase):
+    def test_a_failure_carries_the_key_lines_of_a_run_where_the_same_task_passed(self):
+        with tempfile.TemporaryDirectory() as d:
+            failed_run = make_run(os.path.join(d, "fresh"))
+            other = os.path.join(d, "learned", "seed0", "slice0")
+            os.makedirs(os.path.join(other, "tasks", "aaa_1"))
+            with open(os.path.join(other, "rows.jsonl"), "w") as f:
+                f.write(json.dumps({"task_id": "aaa_1", "success": True}) + "\n")
+                f.write(json.dumps({"task_id": "bbb_2", "success": False}) + "\n")
+            with open(os.path.join(other, "tasks", "aaa_1", "stdout.log"), "w") as f:
+                f.write("[tool] shell → ok\nchatter\n[turn] session=y done outcome=response\n")
+            dig = {x["task_id"]: x for x in proposer.failure_digest(failed_run, contrast_dirs=[os.path.join(d, "learned")])}
+            self.assertEqual(len(dig["aaa_1"]["contrast_log_tail"]), 2)
+            self.assertEqual(dig["bbb_2"]["contrast_log_tail"], [])  # failed there too: no contrast
+            md = proposer.render_evidence({}, list(dig.values()), 1200)
+            self.assertIn("The SAME task passed in another run", md)
+
+    def test_the_bundle_includes_priors_and_the_task_says_to_read_them_first(self):
+        with tempfile.TemporaryDirectory() as d:
+            ws = os.path.join(d, "ws")
+            proposer.write_bundle(ws, load_surface(), {}, {}, [], [], 1200)
+            with open(os.path.join(ws, "priors.md")) as f:
+                self.assertIn("CANDIDATE SET, not the prompt", f.read())
+        self.assertIn("priors.md", proposer.PROPOSER_TASK)
+        self.assertIn("read it first", proposer.PROPOSER_TASK)
+
+
 if __name__ == "__main__":
     unittest.main()

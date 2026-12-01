@@ -39,7 +39,9 @@ else:
     scenarios = sorted(by)
     rng.shuffle(scenarios)
     chosen = [rng.choice(sorted(by[s])) for s in scenarios[: a.n]]
-pool = {"name": a.name, "split": a.split, "sealed": a.sealed, "seed": a.seed, "task_ids": chosen}
+# split_ids: the whole split in its canonical order. The learn-freeze protocol maps each task to a frozen memory by
+# its position here (the same partition exp 137 arm B used), so the order must travel with the pool.
+pool = {"name": a.name, "split": a.split, "sealed": a.sealed, "seed": a.seed, "task_ids": chosen, "split_ids": ids}
 if a.sealed:
     d = os.path.join(os.environ["PHILONT_EVOLVE_SEALED"], "pools")
 else:

@@ -169,5 +169,27 @@ class ArchiveLineage(unittest.TestCase):
                 self.assertTrue(all(json.loads(l)["id"] for l in f))  # append-only history
 
 
+class Protocols(unittest.TestCase):
+    def test_every_param_declares_a_known_protocol_and_memory_units_learn_first(self):
+        s = load_surface()
+        for p in s["params"]:
+            self.assertIn(p.get("protocol"), ("fresh", "learn-freeze"), p["id"])
+        lf = {p["id"] for p in s["params"] if p["protocol"] == "learn-freeze"}
+        self.assertTrue({"case_replay", "case_recall", "skill_recall_no_fill", "learning_admission"} <= lf)
+
+    def test_code_gate_rejects_a_flag_the_parent_does_not_read(self):
+        from evolve.evolver.loop import code_gate
+        unit = next(p for p in load_surface()["params"] if p["id"] == "learning_admission")
+        with tempfile.TemporaryDirectory() as d:
+            self.assertFalse(code_gate(unit, d)[0])  # snapshot without the file (as 1e3c646)
+            os.makedirs(os.path.join(d, "server", "src"))
+            with open(os.path.join(d, unit["source"]), "w") as f:
+                f.write("export const x = 1;")
+            self.assertFalse(code_gate(unit, d)[0])  # file present, flag not read
+            with open(os.path.join(d, unit["source"]), "w") as f:
+                f.write("process.env.PHILONT_LEARNING_ADMISSION")
+            self.assertTrue(code_gate(unit, d)[0])
+
+
 if __name__ == "__main__":
     unittest.main()

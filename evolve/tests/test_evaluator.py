@@ -132,5 +132,37 @@ class Import(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(dest, "tasks", "aa_1", "stdout.log")))
 
 
+class LearnFreezePartition(unittest.TestCase):
+    def test_learn_chunks_match_exp137_arm_b(self):
+        ids = [f"t{i}" for i in range(168)]
+        c = evaluate.chunks(ids, 4)
+        self.assertEqual([len(x) for x in c], [42, 42, 42, 42])
+        self.assertEqual(c[1][0], "t42")  # B_learn_b started at offset 42
+
+    def test_sealed_tasks_use_the_memory_of_their_split_quarter(self):
+        split = [f"s{i}" for i in range(417)]  # ceil(417 / 4) = 105, as B_chal used
+        pool = {"name": "p", "task_ids": ["s0", "s104", "s105", "s300", "s416"], "split_ids": split}
+        g = evaluate.memory_groups(pool, 4)
+        self.assertEqual(g, {0: ["s0", "s104"], 1: ["s105"], 2: ["s300"], 3: ["s416"]})
+
+    def test_a_pool_without_split_order_is_refused(self):
+        with self.assertRaises(SystemExit):
+            evaluate.memory_groups({"name": "p", "task_ids": ["a"]}, 4)
+
+    def test_freeze_copies_a_wal_database_into_one_file(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "m.sqlite")
+            con = sqlite3.connect(src)
+            con.execute("pragma journal_mode=wal")
+            con.execute("create table t(x)")
+            con.execute("insert into t values (1)")
+            con.commit()  # left open: the row may live only in the WAL
+            dest = os.path.join(d, "frozen.sqlite")
+            evaluate.freeze(src, dest)
+            con.close()
+            self.assertEqual(sqlite3.connect(dest).execute("select count(*) from t").fetchone()[0], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

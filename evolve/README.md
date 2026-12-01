@@ -16,10 +16,26 @@ from benchmark checkers kept out of the agent's reach, and it edits the mechanis
 | `surface.json` | What may change. Phase 1 opens only typed, ranged parameters. Prompt segments and modules open later. The `never` list (constitution, honesty gate, safety scan, policy, auth codes, evaluator, tests, this directory) is closed for good. |
 | `evolver/surface.py` | Gate 1: a candidate changes exactly one listed unit, in range, outside `never`. |
 | `evolver/proposer.py` | The proposer is **philont itself** (same code, same model) reading a digest of its own failures. It writes one candidate and must cite at least two real failed tasks. |
+| `priors.md` | What controlled experiments already measured about memory and self-improvement, each line with its source. The proposer reads it first so it does not re-propose a falsified direction. |
+| `evolver/review.py` | A model call that never sees a score. It checks that at least two cited tasks' logs show the mechanism the unit controls. |
 | `evolver/stats.py` | Paired comparison and the non-compensatory accept rule: gain above the measured noise band, wins:losses ≥ 2:1, no regressed difficulty group, a cost gate (RRSI) and a false-completion gate. |
 | `evolver/archive.py` | Append-only record of every candidate and every gate result, with lineage and a clade score (HGM). |
 | `evolver/loop.py` | `init` / `baseline` / `step [--dry-run]` / `approve`. Nothing becomes the parent without `approve`. |
 | `evaluators/appworld/` | The AppWorld evaluator. `aw` is the agent's only way into AppWorld and has no route to the checker. `aw_server.py` serves `evaluate` only to the runner's token. `run.py` runs one slice. `evaluate.py` runs and compares, and prints only aggregates for sealed pools. `make_pool.py` builds pools with one task per scenario. |
+
+## Two evaluation protocols
+
+philont's memory is a core feature, so a unit that acts only through memory cannot be judged with a fresh
+store per task: it would show no effect by construction. Each param in `surface.json` declares a `protocol`.
+
+- `fresh` uses a new memory store per task. This is the leaderboard protocol and matches exp 137 arm A.
+- `learn-freeze` learns online over the evolve pool in S slices, freezes each slice's memory, and runs every
+  sealed task with the frozen memory of its quarter of the split. This matches exp 137 arm B (same partition).
+  The screen gate reads the screen tasks out of the learn phase, so no extra runs happen before deciding
+  whether the sealed phase is worth paying for.
+
+A further `code` gate rejects a candidate whose env is not read by the parent's checkout. One example is a
+flag that exists on main but not in the parent snapshot; evaluating it would wrongly score "no effect".
 
 ## Sealing
 
