@@ -25,7 +25,10 @@ function countBy<T>(items: T[], key: (t: T) => string): Record<string, number> {
 
 export function renderLearningStats(memory: MemoryHandle, windowDays = 7): string {
   const lines: string[] = [];
-  lines.push(`=== Learning instrumentation (window ${windowDays}d) ===`);
+  // The counters are LIFETIME totals (metrics.snapshot() is not windowed); only the action-log section
+  // below is cut to the window. The header used to say "window 7d" over a list that ran back to July,
+  // and lifetime numbers were read as a week's (2026-12-01 audit).
+  lines.push(`=== Learning instrumentation (counters: lifetime; action log: last ${windowDays}d) ===`);
 
   // 1) Raw counters
   try {
