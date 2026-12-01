@@ -260,6 +260,19 @@ const SPECS: readonly ControllerSpec[] = [
     envSwitch: 'PHILONT_ARTIFACT_READBACK',
   },
   {
+    id: 'state_verify',
+    failureMode:
+      'the agent changed state outside the conversation (an app record, a remote service, a database through shell) and reported the task done from its memory of what it ran — nobody re-read the world; artifact_readback covers local files only and production has no checker to borrow',
+    module: 'server/src/state_verify.ts',
+    entry: 'shouldVerifyState + renderStateVerifyDirective',
+    layer: 'answer-time',
+    shape: 'regen',
+    firesWhen:
+      'once per turn, before the final reply of a turn with ≥1 successful write/execute call outside the self domain (pure-compute tools and the memory tool excluded): the reply is held and the model re-reads the changed state with read-only calls, compares it with the request item by item, fixes gaps, then reports what it verified (state_verify.fired / changed / confirmed). PHILONT_STATE_VERIFY=0 disables',
+    countable: true,
+    envSwitch: 'PHILONT_STATE_VERIFY',
+  },
+  {
     id: 'owner_verdict',
     failureMode:
       'work with no mechanical oracle (advice, writing, plans) has no acceptance signal, and "不对 / 重来" from the owner is processed as a new task — nothing records that the previous reply failed, so neither the judge nor the honesty gate ever learns its own false-positive rate',

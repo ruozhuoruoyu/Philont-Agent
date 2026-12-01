@@ -42,6 +42,7 @@ const EXPECTED_IDS = [
   'acceptance_gate',
   'artifact_readback',
   'owner_verdict',
+  'state_verify',
 ];
 
 test('enumeration: every existing gate is registered exactly once', () => {
@@ -87,6 +88,7 @@ test('enumeration: the two per-call deciders are enumerated but not fire-counted
       'output_format',
       'skill_keep_best',
       'skill_safety_scan',
+      'state_verify',
       'viability',
     ].sort(),
   );
@@ -169,7 +171,7 @@ test('logRegisteredControllers emits a one-line summary of the registry', () => 
   const lines: string[] = [];
   logRegisteredControllers((m) => lines.push(m));
   assert.equal(lines.length, 1);
-  assert.ok(lines[0].includes('17 controllers registered'));
+  assert.ok(lines[0].includes('18 controllers registered'));
   assert.ok(lines[0].includes('fire-counted:'));
   assert.ok(lines[0].includes('enumerated-only:'));
   assert.ok(lines[0].includes('plan_protocol'));

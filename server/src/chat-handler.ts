@@ -338,6 +338,8 @@ import { playbookSignature } from '@agent/memory';
 import { userAsksProgressStatus, statusQuestionGateReason } from './status_question.js';
 import { tokenOfTargetRef, ownerMentionedToken, OWNER_RECENT_USER_WINDOW_MS, OWNER_RECENT_ASSISTANT_WINDOW_MS } from './owner_recent.js';
 import { artifactReadbackEnabled, checkTurnArtifacts, renderReadbackDirective } from './artifact_readback.js';
+import { stateVerifyEnabled, shouldVerifyState, externalEffectCalls, summarizeEffects, renderStateVerifyDirective } from './state_verify.js';
+import { proseLessonsMode } from './prose_lessons.js';
 import { detectOwnerVerdict, renderRejectionDirective, OWNER_VERDICT_WINDOW_MS } from './owner_verdict.js';
 
 /**
@@ -7083,7 +7085,7 @@ export function buildMemoryPrefix(recallQuery: string, signalBus?: TurnSignalBus
         fallback: () => memory.skills.listByMaturity('playbook', 30),
       })
     : null;
-  const failurePlaybooks = relevanceOn
+  const failurePlaybooksSelected = relevanceOn
     ? pbSel!
         .filter((p) => p.source?.startsWith('plan-failure:'))
         .slice(0, FAILURE_MODE_TOP_N)
@@ -7091,6 +7093,9 @@ export function buildMemoryPrefix(recallQuery: string, signalBus?: TurnSignalBus
         .listByMaturity('playbook', 30)
         .filter((p) => p.source?.startsWith('plan-failure:'))
         .slice(0, FAILURE_MODE_TOP_N);
+  // 2026-12-01: playbooks are prose lessons — selected and counted but not rendered in shadow (prose_lessons.ts).
+  const proseShadow = proseLessonsMode() === 'shadow';
+  const failurePlaybooks = proseShadow ? [] : failurePlaybooksSelected;
   if (failurePlaybooks.length > 0) {
     lines.push('');
     lines.push('## ❌ My past failure patterns');
@@ -7119,13 +7124,17 @@ export function buildMemoryPrefix(recallQuery: string, signalBus?: TurnSignalBus
   const PLAYBOOK_TOP_N = 5;
   // P1: lessons cap 5 (OFF) → 3 (ON). When ON, partition the shared relevance-ranked playbook superset.
   const LESSON_CAP = relevanceOn ? 3 : PLAYBOOK_TOP_N;
-  const failureNames = new Set(failurePlaybooks.map((p) => p.name));
-  const playbooks = relevanceOn
+  const failureNames = new Set(failurePlaybooksSelected.map((p) => p.name));
+  const playbooksSelected = relevanceOn
     ? pbSel!.filter((p) => !failureNames.has(p.name)).slice(0, LESSON_CAP)
     : memory.skills
-        .listByMaturity('playbook', PLAYBOOK_TOP_N + failurePlaybooks.length)
+        .listByMaturity('playbook', PLAYBOOK_TOP_N + failurePlaybooksSelected.length)
         .filter((p) => !failureNames.has(p.name))
         .slice(0, PLAYBOOK_TOP_N);
+  const playbooks = proseShadow ? [] : playbooksSelected;
+  if (proseShadow && failurePlaybooksSelected.length + playbooksSelected.length > 0) {
+    memory.metrics.increment('playbook.shadow.turns');
+  }
   // 2026-09-20: what was SHOWN, for the two edges playbooks never had — contradiction at turn close
   // (offeredPlaybooks) and disuse retirement (offered_count; see retireStalePlaybooks on the idle tick).
   {
@@ -11251,7 +11260,11 @@ async function handleChatSendInner(
   if (messages[0]) {
     memory.metrics.increment('turn.total'); // instrumentation denominator: user turns where routing was evaluated
     const inj = buildRoutingInjection(userMessage, memory.routingRules);
-    if (inj.matched > 0) {
+    if (inj.matched > 0 && proseLessonsMode() === 'shadow') {
+      // Selected and counted, not shown (prose_lessons.ts). No activeRuleIds: an unshown rule earns no outcome.
+      memory.metrics.increment('routing.shadow.turns');
+      memory.metrics.increment('routing.shadow.rules', inj.matched);
+    } else if (inj.matched > 0) {
       memory.metrics.increment('routing.inject.turns');
       memory.metrics.increment('routing.inject.rules', inj.matched);
       messages[0] = {
@@ -14084,6 +14097,9 @@ async function runToolLoop(
   let claimGroundingAttempts = 0;
   // 2026-10-08: artifact read-back regeneration budget; cap=1 (artifact_readback.ts).
   let artifactReadbackAttempts = 0;
+  // Index into inTurnRecords where the state-verification pass began (null = not fired this turn).
+  let stateVerifyFiredAt: number | null = null;
+  let stateVerifyOutcomeCounted = false;
   // Phase 18 WS2: carries a stop_and_report verdict from the ViabilityGate to the final emit so the outcome
   // class is downgraded deterministically (independent of whether the regen dropped the continuation pitch).
   let viabilityStopPending = false;
@@ -15342,6 +15358,48 @@ async function runToolLoop(
         } catch (e) {
           console.warn('[artifact-readback] skipped:', (e as Error)?.message);
         }
+      }
+
+      // 2026-12-01 pre-completion state verification (state_verify.ts): a turn that changed state outside
+      // the conversation re-reads that state with read-only calls before it reports. Once per turn.
+      if (stateVerifyFiredAt === null && stateVerifyEnabled()) {
+        try {
+          const classify = (name: string, input: Record<string, unknown>) => tools.classify(name, input);
+          if (shouldVerifyState({
+            records: inTurnRecords,
+            classify,
+            replyText: response.content,
+            statusQuestionTurn: signalBus.statusQuestionTurn,
+          })) {
+            const effects = externalEffectCalls(inTurnRecords, classify);
+            stateVerifyFiredAt = inTurnRecords.length;
+            memory.metrics.increment('state_verify.fired');
+            recordControllerFire('state_verify');
+            audit.append('self_domain_write', {
+              source: 'state_verify',
+              origin: 'Internal',
+              toolName: 'state_verify_fired',
+              sessionId,
+              effects: summarizeEffects(effects),
+            });
+            console.warn(`[state-verify] session=${safeSessionId(sessionId)} holding the reply: ${summarizeEffects(effects)} changed external state`);
+            onTrace?.({ kind: 'loop-control', tier: 4, text: '提交前核验:重新读取改动过的状态再回复' });
+            messages.push({ role: 'assistant', content: response.content });
+            pushGateDirective(messages, renderStateVerifyDirective(effects));
+            continue;
+          }
+        } catch (e) {
+          console.warn('[state-verify] skipped:', (e as Error)?.message);
+        }
+      } else if (stateVerifyFiredAt !== null && !stateVerifyOutcomeCounted) {
+        // What the verification pass did: changed something again (it found a gap) or only read.
+        stateVerifyOutcomeCounted = true;
+        try {
+          const after = inTurnRecords.slice(stateVerifyFiredAt);
+          const changedAgain = externalEffectCalls(after, (n, i) => tools.classify(n, i)).length > 0;
+          memory.metrics.increment(changedAgain ? 'state_verify.changed' : 'state_verify.confirmed');
+          console.log(`[state-verify] session=${safeSessionId(sessionId)} pass done: ${after.length} call(s), ${changedAgain ? 'state changed again' : 'read-only'}`);
+        } catch { /* bookkeeping only */ }
       }
 
       // Force deep_explore before emitting a flat answer. This is the path a flat-searching model
