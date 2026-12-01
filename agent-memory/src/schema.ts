@@ -20,7 +20,7 @@ import {
   DEFAULT_CONSTITUTION_RED_LINES,
 } from './constitution_defaults.js';
 
-export const SCHEMA_VERSION = 52;
+export const SCHEMA_VERSION = 53;
 
 /**
  * Canonical id for the bootstrap root pursuit. Used consistently by v7 migration and empty-DB init
@@ -176,6 +176,9 @@ CREATE TABLE IF NOT EXISTS memory_skills (
   -- offered_count alone cannot tell "shown because it fit, and passed over" from "shown because the
   -- ranker had nothing and filled the slot"; the eviction rule needs the first and was using the sum.
   matched_count    INTEGER NOT NULL DEFAULT 0,
+  -- v53 (2026-10-09): true-signal credit while shown — owner verdicts / acceptance checks (learning_admission).
+  truth_pass       INTEGER NOT NULL DEFAULT 0,
+  truth_fail       INTEGER NOT NULL DEFAULT 0,
   created_at       INTEGER NOT NULL,
   -- v3: feedback loop fields
   success_count    INTEGER NOT NULL DEFAULT 0,
@@ -1485,6 +1488,12 @@ function migrateV51ToV52(db: Database.Database): void {
   addColumnIfMissing(db, 'memory_cases', 'owner_verdict', 'TEXT');
 }
 
+/** v53 (2026-10-09): skills carry true-signal credit collected while they were shown (owner verdict / acceptance check). */
+function migrateV52ToV53(db: Database.Database): void {
+  addColumnIfMissing(db, 'memory_skills', 'truth_pass', 'INTEGER NOT NULL DEFAULT 0');
+  addColumnIfMissing(db, 'memory_skills', 'truth_fail', 'INTEGER NOT NULL DEFAULT 0');
+}
+
 /**
  * The CREATE TABLE text is the truth about which columns exist; the migrations are the path that was
  * walked to get there. When a shipped migration is edited after databases have walked it, the two
@@ -1808,6 +1817,9 @@ export function initSchema(db: Database.Database): void {
   }
   if (current < 52) {
     migrateV51ToV52(db);
+  }
+  if (current < 53) {
+    migrateV52ToV53(db);
   }
   reconcileColumnsWithDdl(db, ALL_TABLE_DDL.join('\n'));
 
