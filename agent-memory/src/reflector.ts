@@ -21,6 +21,7 @@
 import type { SkillStore } from './skills.js';
 import type { ActionLog } from './actions.js';
 import type { RawStore } from './raw.js';
+import { checkLeakage, leakageCheckEnabled } from './artifact_leakage.js';
 import type { ExtractorLlmClient } from './extractor.js';
 import type { Action, RawMessage, ReflectResult, Skill } from './types.js';
 import type { MemoryAuditHook } from './audit.js';
@@ -251,6 +252,9 @@ export class SessionReflector {
     actions: Action[],
     tag: string,
   ): Promise<ReflectResult> {
+    /** The owner's own words in this range — the source of task-specific literals a skill must not repeat. */
+    const userTexts = messages.filter((m) => m.role === 'user').map((m) => m.content ?? '');
+    let leakySkipped = 0;
     // No conversation or no actions → no skills to extract
     if (messages.length === 0) {
       return {
@@ -373,6 +377,18 @@ export class SessionReflector {
           // the threshold stays at the store default. Measured at 0.35, `lean-linarith-needs-cast`
           // merges into `lean-omega-needs-positivity` at j=0.42 — and a merge OVERWRITES the older
           // skill's action template, so a false merge silently destroys a learned rule.
+          // 2026-10-09 learning admission (RRSI's leakage critic): a skill that repeats the session's own
+          // task-specific literals — paths, ids, emails, quoted names, long numbers — would score on this
+          // task and fire nowhere else. Skipped, counted, never stored. See artifact_leakage.ts.
+          if (leakageCheckEnabled()) {
+            const leak = checkLeakage(`${spec.name}\n${spec.description}\n${spec.action_template}`, userTexts);
+            if (leak.leaky) {
+              leakySkipped++;
+              this.metrics?.increment('reflector.leaky_skipped');
+              this.auditHook?.append('self_domain_write', { source: 'reflector', origin: 'Internal', toolName: 'skip_leaky_skill', sessionId: tag, skillName: spec.name, kind, hits: leak.hits });
+              continue;
+            }
+          }
           const dup = kind === 'positive'
             ? this.skills.findDuplicateCandidates(spec.name, spec.description)[0]
             : undefined;
@@ -431,6 +447,7 @@ export class SessionReflector {
     // 2026-06-08: cap draft skills so the reflector can't grow the store unboundedly (it mints new
     // drafts every idle cycle). Evicts the lowest-scored unused drafts; curated/promoted skills
     // (confirmed/stable/playbook) and disk-loaded skills are never touched.
+    if (leakySkipped > 0) console.log(`[reflector] skipped ${leakySkipped} skill(s) that repeated task-specific literals (learning admission / leakage check)`);
     const prunedDrafts = this.skills.pruneDraftsToCap(MAX_DRAFT_SKILLS);
     if (prunedDrafts > 0) {
       console.log(`[reflector] pruned ${prunedDrafts} low-value draft skill(s) (cap ${MAX_DRAFT_SKILLS})`);
