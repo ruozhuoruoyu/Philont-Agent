@@ -110,5 +110,27 @@ class OracleGate(unittest.TestCase):
                 srv.wait()
 
 
+class Import(unittest.TestCase):
+    def test_import_keeps_pool_tasks_only_and_copies_logs(self):
+        import import_runs  # noqa: E402
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "src")
+            os.makedirs(os.path.join(src, "tasks", "aa_1"))
+            with open(os.path.join(src, "tasks.jsonl"), "w") as f:
+                f.write(json.dumps({"task_id": "aa_1", "success": True, "sec": 10, "acceptance": None, "method": "pfresh"}) + "\n")
+                f.write(json.dumps({"task_id": "bb_1", "success": False, "sec": 20}) + "\n")
+                f.write(json.dumps({"task_id": "cc_1", "success": False, "error": "boom"}) + "\n")
+            with open(os.path.join(src, "tasks", "aa_1", "stdout.log"), "w") as f:
+                f.write("[memory-prefix] size=900\n[memory-prefix] size=1200\n")
+            dest = os.path.join(d, "dest")
+            n = import_runs.convert(src, dest, {"aa_1", "cc_1"})
+            self.assertEqual(n, 1)  # bb_1 is outside the pool, cc_1 errored
+            with open(os.path.join(dest, "rows.jsonl")) as f:
+                row = json.loads(f.readline())
+            self.assertEqual(row["prefix_chars"], 1200)
+            self.assertNotIn("acceptance", row)  # only evaluator fields travel
+            self.assertTrue(os.path.exists(os.path.join(dest, "tasks", "aa_1", "stdout.log")))
+
+
 if __name__ == "__main__":
     unittest.main()

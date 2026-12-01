@@ -70,5 +70,47 @@ class Proposal(unittest.TestCase):
         self.assertIn("TWO different failed tasks", t)
 
 
+
+class MechanismReview(unittest.TestCase):
+    def setUp(self):
+        from evolve.evolver import review
+        self.review = review
+        self.unit = next(p for p in load_surface()["params"] if p["id"] == "llm_max_tokens")
+        self.prop = {"kind": "param", "unit": "llm_max_tokens", "value": 32000, "hypothesis": "outputs are cut",
+                     "support_tasks": ["a_1", "b_1"]}
+        self.digest = [
+            {"task_id": "a_1", "failed_requirements": ["assert answers match."], "log_tail": ["[aux-llm] output truncated at max_tokens=256"]},
+            {"task_id": "b_1", "failed_requirements": [], "log_tail": []},
+        ]
+
+    def test_prompt_shows_what_the_unit_governs_and_no_scores(self):
+        p = self.review.build_prompt(self.prop, self.unit, self.digest)
+        self.assertIn("PHILONT_LLM_MAX_TOKENS", p)
+        self.assertIn("main-model output ceiling", p)
+        self.assertIn("[aux-llm] output truncated", p)
+        self.assertIn("(no key log lines)", p)
+        self.assertNotRegex(p, r"\btgc\b|\bsgc\b|pass rate|score")
+
+    def test_supported_with_fewer_than_two_tasks_is_unsupported(self):
+        v = self.review.parse_verdict('{"verdict": "supported", "tasks_supporting": 1, "reason": "one"}')
+        self.assertEqual(v["verdict"], "unsupported")
+        self.assertEqual(self.review.parse_verdict("no json")["verdict"], "unsupported")
+        self.assertEqual(self.review.parse_verdict('{"verdict": "maybe", "tasks_supporting": 3}')["verdict"], "unsupported")
+        self.assertEqual(self.review.parse_verdict('{"verdict": "supported", "tasks_supporting": 2, "reason": "ok"}')["verdict"], "supported")
+
+    def test_review_uses_only_cited_tasks_and_the_injected_model(self):
+        seen = {}
+
+        def fake(env_file, system, user):
+            seen["user"] = user
+            return '{"verdict": "unsupported", "tasks_supporting": 0, "reason": "aux lines are not the main model"}'
+
+        v = self.review.review(self.prop, self.unit, self.digest + [{"task_id": "z_9", "log_tail": ["SECRET"]}], "unused", ask=fake)
+        self.assertEqual(v["verdict"], "unsupported")
+        self.assertNotIn("SECRET", seen["user"])
+        none_cited = self.review.review({**self.prop, "support_tasks": ["q_1"]}, self.unit, self.digest, "unused", ask=fake)
+        self.assertIn("fewer than two", none_cited["reason"])
+
+
 if __name__ == "__main__":
     unittest.main()

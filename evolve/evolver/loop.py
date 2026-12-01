@@ -9,6 +9,7 @@ Gates, in order; the first failure rejects (non-compensatory):
   proposal   the proposer wrote a parseable candidate (kind "none" is recorded, not an error)
   surface    the change is one unit of evolve/surface.json, in range, not on the never list
   support    ≥2 distinct tasks the parent really failed are cited
+  review     a separate model call, blind to scores, finds that ≥2 cited tasks' logs show the mechanism the unit controls
   screen     open screen pool: the child loses at most 2 more tasks than it wins against the parent
   sealed     sealed pool, 2 seeds, decided by the evaluator (gain above the band, 2:1, no regressed group,
              cost and false-completion gates); this program only ever sees the decision and its aggregate reasons
@@ -27,7 +28,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, REPO)
-from evolve.evolver import proposer, stats  # noqa: E402
+from evolve.evolver import proposer, review, stats  # noqa: E402
 from evolve.evolver.archive import Archive  # noqa: E402
 from evolve.evolver.surface import check_candidate, env_overrides, load_surface  # noqa: E402
 
@@ -110,8 +111,9 @@ def cmd_step(a) -> None:
     arch = Archive(os.path.join(HOME, "archive.jsonl"))
     pid, pov = s["parent"]["id"], s["parent"]["overrides"]
     runs = s.get("parent_runs", {})
-    if not all(k in runs for k in ("evolve", "screen", "sealed")):
-        sys.exit("parent has no baseline runs yet: run `loop.py baseline` first")
+    needed = ("evolve",) if a.dry_run else ("evolve", "screen", "sealed")  # a dry run stops before screen/sealed
+    if not all(k in runs for k in needed):
+        sys.exit(f"parent lacks run(s) {[k for k in needed if k not in runs]}: run `loop.py baseline` first")
 
     evolve_dir = os.path.join(HOME, "runs", runs["evolve"])
     evolve_rows = open_rows(runs["evolve"])
@@ -142,6 +144,12 @@ def cmd_step(a) -> None:
     arch.record_gate(cid, "support", ok, why)
     if not ok:
         print(json.dumps({"result": "rejected", "id": cid, "gate": "support", "why": why}))
+        return
+    unit = next((p for p in surface.get("params", []) if p["id"] == candidate.get("unit")), {"id": candidate.get("unit")})
+    rv = review.review(prop, unit, proposer.failure_digest(evolve_dir, max_tasks=10**6), s["base_env"])
+    arch.record_gate(cid, "review", rv["verdict"] == "supported", f"{rv['verdict']} ({rv['tasks_supporting']} tasks): {rv.get('reason', '')}")
+    if rv["verdict"] != "supported":
+        print(json.dumps({"result": "rejected", "id": cid, "gate": "review", "why": rv.get("reason", "")}))
         return
     if a.dry_run:
         arch.set_status(cid, "dry-run-stopped")
