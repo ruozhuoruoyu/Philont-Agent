@@ -77,12 +77,31 @@ def failure_digest(run_dir: str, max_tasks: int = 40, tail: int = 30, contrast_d
     return out
 
 
+def failure_classes(digest: list[dict], timeout: int) -> list[str]:
+    """A tally that names the dominant failure class before the per-task detail, so the proposer sees which
+    pattern most failures share instead of only the one its surface happens to have a knob for."""
+    n = len(digest)
+    wall = [d for d in digest if (d.get("sec") or 0) >= timeout - 200]
+    false_done = [d for d in digest if d.get("completed") and d not in wall]
+    errored = [d for d in digest if d.get("error")]
+    other = n - len(wall) - len(false_done)
+    return [
+        f"- {len(false_done)} of {n}: the agent finished and marked the task complete, and the checker failed it "
+        "(a wrong answer or a wrong final state that the agent did not notice)",
+        f"- {len(wall)} of {n}: ended within 200 s of the {timeout} s wall (ran out of time)",
+        f"- {other} of {n}: other (gave up, crashed or never marked complete)" + (f"; {len(errored)} with a runner error" if errored else ""),
+    ]
+
+
 def render_evidence(summary: dict, digest: list[dict], timeout: int) -> str:
     lines = [
         "# Evidence: the parent configuration on the evolve pool",
         "",
         f"Aggregates: {json.dumps(summary)}",
         f"Per-task wall-clock limit: {timeout}s (a task near it ran out of time rather than failing on its own).",
+        "",
+        "## What the failures are",
+        *failure_classes(digest, timeout),
         "",
         f"## Failed tasks ({len(digest)} shown)",
     ]
@@ -104,10 +123,37 @@ def render_evidence(summary: dict, digest: list[dict], timeout: int) -> str:
     return "\n".join(lines) + "\n"
 
 
-def render_archive(rows: list[dict]) -> str:
+def closed_units(rows: list[dict], parent: str) -> dict[str, str]:
+    """Units already rejected for this parent, with the last rejection reason. Re-proposing one needs evidence
+    of a kind that rejection did not consider (the proposer must name it in `new_evidence`)."""
+    out: dict[str, str] = {}
+    for r in rows:
+        c = r.get("candidate") or {}
+        if r.get("parent") == parent and str(r.get("status", "")).startswith("rejected") and c.get("unit"):
+            failed = [g for g in r.get("gates", []) if not g["passed"]]
+            out[c["unit"]] = failed[-1]["detail"] if failed else r["status"]
+    return out
+
+
+def render_archive(rows: list[dict], parent: str = "root") -> str:
     if not rows:
         return "# Earlier candidates\n\n(none yet)\n"
     lines = ["# Earlier candidates", ""]
+    closed = closed_units(rows, parent)
+    if closed:
+        lines.append("## Units already rejected for the current parent")
+        lines.append("A rejection closes the UNIT, not just the argument that was made for it. Propose one of these again only")
+        lines.append("with a kind of evidence the rejection below did not consider, named in `new_evidence`.")
+        for u, why in closed.items():
+            lines.append(f"- {u}: {why}")
+        lines.append("")
+    findings = [r for r in rows if r.get("status") == "finding"]
+    if findings:
+        lines.append("## Findings (no surface unit addressed the failures)")
+        for r in findings:
+            lines.append(f"- {r['id']}: {r.get('hypothesis', '')}  needs: {r.get('needs', '')}")
+        lines.append("")
+    lines.append("## All candidates")
     for r in rows:
         gates = "; ".join(f"{g['gate']}={'pass' if g['passed'] else 'FAIL'} ({g['detail']})" for g in r.get("gates", []))
         lines.append(f"- {r['id']} parent={r.get('parent')} change={json.dumps(r.get('candidate'))} status={r.get('status')}")
@@ -124,37 +170,60 @@ def surface_with_current(surface: dict, parent_overrides: dict[str, str]) -> dic
     return s
 
 
-PROPOSER_TASK = """You are philont, improving your own harness. Your workspace holds four files:
+PROPOSER_TASK = """You are philont, improving your own harness. Your workspace holds:
   priors.md     what earlier controlled experiments already measured — read it first
-  surface.json  what you are allowed to change (phase {phase}: only the `params` list; each has a range, its current
-                value, and a `protocol`: `learn-freeze` units act only through learned memory and are judged that way)
-  evidence.md   how the current configuration did on the evolve pool, a digest of every task it failed, and, where
-                the same task passed in another run, that run's key lines for contrast
-  archive.md    candidates already tried and why each was accepted or rejected
+  evidence.md   how the current configuration did on the evolve pool: what kinds of failure dominate, then a digest
+                of every failed task, and, where the same task passed in another run, that run's key lines
+  surface.json  what you may change (phase {phase}). `params`: env settings with a range and current value.
+                `modules`: source files you may edit, ONE per candidate; each says what it governs and its
+                `protocol` (`learn-freeze` units act only through learned memory and are judged that way)
+  modules/      a copy of every module file as it is in the current configuration (read these before editing)
+  archive.md    candidates already tried, units already rejected, and findings
 
-Read all four with readFile. Then find ONE change, inside surface.json, that would fix a failure pattern you can
-point to in at least TWO different failed tasks. Do not propose anything already rejected in archive.md for the
-same reason. Prefer the pattern behind the most failures. A change that cannot plausibly affect the cited failures
-is worse than no change.
+Read priors.md, evidence.md, surface.json and archive.md with readFile. Start from the failure class that covers
+the MOST failed tasks and ask what mechanism produces it, reading the logs. Then decide:
 
-Write your proposal with writeFile to proposal.json, exactly this shape and nothing else:
-{{"kind": "param", "unit": "<param id from surface.json>", "value": <new value within its range>,
-  "hypothesis": "<the failure pattern and why this change addresses it, 2-4 sentences>",
+A. A param in surface.json controls that mechanism, and at least TWO failed tasks' logs show it -> write
+   {{"kind": "param", "unit": "<param id>", "value": <in range>, ...common fields}}
+B. A module controls it -> copy nothing; edit the file under candidate/ (it is pre-copied from modules/) with the
+   `patch` tool, keeping the change small and confined to that one file, then write
+   {{"kind": "diff", "unit": "<module id>", ...common fields}}
+C. Nothing on the surface controls it -> write {{"kind": "none", "hypothesis": "<the dominant failure class and the
+   mechanism behind it>", "needs": "<what would have to change, and where in the code if you can tell>",
+   "support_tasks": [...]}}. This is a valued result, not a failure: it tells the owner what the surface lacks.
+   Never stretch a unit whose mechanism the logs do not show — a change that cannot plausibly affect the cited
+   failures is worse than none.
+
+Common fields for A and B:
+  "hypothesis": "<the failure pattern and the mechanism, 2-4 sentences>",
   "predicted": "<which kind of task should flip from fail to pass, and what could get worse>",
-  "support_tasks": ["<task_id>", "<task_id>", ...]}}
-If no change in the surface can address the failures, write {{"kind": "none", "hypothesis": "<why>"}} instead.
-Then reply with one line saying what you proposed."""
+  "support_tasks": ["<task_id>", "<task_id>", ...]   (at least two failed tasks whose logs show the mechanism)
+  "new_evidence": "<only when re-proposing a unit listed as already rejected: what this evidence shows that the
+                   rejection did not consider>"
+Write the object with writeFile to proposal.json and nothing else in that file. Then reply with one line."""
+
+
+def module_units(surface: dict) -> list[dict]:
+    m = surface.get("modules", {})
+    return m.get("units", []) if int(surface.get("phase", 1)) >= int(m.get("enabled_from_phase", 99)) else []
 
 
 def write_bundle(ws: str, surface: dict, parent_overrides: dict[str, str], summary: dict, digest: list[dict],
-                 archive_rows: list[dict], timeout: int) -> None:
+                 archive_rows: list[dict], timeout: int, parent_dir: str | None = None, parent_id: str = "root") -> None:
     os.makedirs(ws, exist_ok=True)
+    if parent_dir:
+        for u in module_units(surface):
+            src = os.path.join(parent_dir, u["path"])
+            for top in ("modules", "candidate"):
+                dest = os.path.join(ws, top, u["path"])
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                shutil.copyfile(src, dest)
     with open(os.path.join(ws, "surface.json"), "w") as f:
         json.dump(surface_with_current(surface, parent_overrides), f, indent=1)
     with open(os.path.join(ws, "evidence.md"), "w") as f:
         f.write(render_evidence(summary, digest, timeout))
     with open(os.path.join(ws, "archive.md"), "w") as f:
-        f.write(render_archive(archive_rows))
+        f.write(render_archive(archive_rows, parent_id))
     shutil.copyfile(PRIORS, os.path.join(ws, "priors.md"))
 
 
@@ -177,6 +246,27 @@ def run_proposer(philont_dir: str, env_file: str, ws: str, out_dir: str, phase: 
         return ""
     with open(path) as f:
         return f.read()
+
+
+def candidate_diff(ws: str, path: str) -> str:
+    """The git diff of the proposer's edit to one module file (modules/<path> -> candidate/<path>), with the
+    repository-relative path on both sides so it applies to a child checkout with `git apply`."""
+    a, b = os.path.join(ws, "modules", path), os.path.join(ws, "candidate", path)
+    if not (os.path.isfile(a) and os.path.isfile(b)):
+        return ""
+    p = subprocess.run(["git", "diff", "--no-index", "--no-color", "--", a, b], capture_output=True, text=True)
+    if not p.stdout:
+        return ""
+    out = []
+    for line in p.stdout.splitlines():
+        if line.startswith("diff --git "):
+            line = f"diff --git a/{path} b/{path}"
+        elif line.startswith("--- "):
+            line = f"--- a/{path}"
+        elif line.startswith("+++ "):
+            line = f"+++ b/{path}"
+        out.append(line)
+    return "\n".join(out) + "\n"
 
 
 def parse_proposal(text: str) -> dict | None:

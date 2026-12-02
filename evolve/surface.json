@@ -1,218 +1,250 @@
 {
-  "version": 1,
-  "phase": 1,
-  "_comment": "The evolvable surface (docs/design/rsi_harness_evolution.md §3.2). A candidate may change ONE unit listed here and nothing else; the selector's first gate rejects any patch touching a path outside the units enabled for the current phase, or anything under `never`. Every env name and range below was checked against the source on 2026-12-01.",
-  "params": [
-    {
-      "id": "tool_loop_max",
-      "env": "PHILONT_TOOL_LOOP_MAX",
-      "type": "int",
-      "min": 5,
-      "max": 100,
-      "default": 20,
-      "source": "server/src/chat-handler.ts",
-      "note": "tool-loop iterations for a fast-mode turn",
-      "protocol": "fresh"
-    },
-    {
-      "id": "tool_loop_max_slow",
-      "env": "PHILONT_TOOL_LOOP_MAX_SLOW",
-      "type": "int",
-      "min": 10,
-      "max": 100,
-      "default": 40,
-      "source": "server/src/chat-handler.ts",
-      "note": "tool-loop iterations for a slow-mode turn",
-      "protocol": "fresh"
-    },
-    {
-      "id": "llm_max_tokens",
-      "env": "PHILONT_LLM_MAX_TOKENS",
-      "type": "int",
-      "min": 4096,
-      "max": 65536,
-      "default": 16000,
-      "source": "server/src/llm-adapter.ts",
-      "note": "main-model output ceiling; thinking tokens count against it",
-      "protocol": "fresh"
-    },
-    {
-      "id": "inspection_streak_at",
-      "env": "PHILONT_INSPECTION_STREAK_AT",
-      "type": "int",
-      "min": 0,
-      "max": 30,
-      "default": 8,
-      "source": "server/src/in_turn_reflection.ts",
-      "note": "read-only calls in a row before the inspection-streak nudge; 0 disables",
-      "protocol": "fresh"
-    },
-    {
-      "id": "memory_prefix_cap",
-      "env": "MEMORY_PREFIX_TOTAL_CAP",
-      "type": "int",
-      "min": 8000,
-      "max": 48000,
-      "default": 24000,
-      "source": "server/src/chat-handler.ts",
-      "note": "characters of memory prefix before trimming",
-      "protocol": "learn-freeze"
-    },
-    {
-      "id": "cross_turn_reflection_threshold",
-      "env": "PHILONT_CROSS_TURN_REFLECTION_THRESHOLD",
-      "type": "int",
-      "min": 2,
-      "max": 10,
-      "default": 3,
-      "source": "server/src/chat-handler.ts",
-      "note": "same-root-cause failures before cross-turn reflection fires",
-      "protocol": "fresh"
-    },
-    {
-      "id": "case_recall",
-      "env": "PHILONT_CASE_RECALL",
-      "type": "enum",
-      "values": [
-        "off",
-        "on"
-      ],
-      "default": "off",
-      "source": "server/src/chat-handler.ts",
-      "note": "one-line judge-verified cases of similar earlier runs in the prefix",
-      "protocol": "learn-freeze"
-    },
-    {
-      "id": "case_replay",
-      "env": "PHILONT_CASE_REPLAY",
-      "type": "enum",
-      "values": [
-        "off",
-        "success",
-        "all"
-      ],
-      "default": "off",
-      "source": "server/src/chat-handler.ts",
-      "note": "earlier runs rendered as trajectories",
-      "protocol": "learn-freeze"
-    },
-    {
-      "id": "skill_recall_no_fill",
-      "env": "PHILONT_SKILL_RECALL_NO_FILL",
-      "type": "enum",
-      "values": [
-        "on",
-        "off"
-      ],
-      "default": "on",
-      "source": "server/src/skill_recall.ts",
-      "protocol": "learn-freeze",
-      "note": "a recall section with no relevant match stays empty instead of filling from the global top-N (exp 103: unrelated recall is harmful)"
-    },
-    {
-      "id": "skill_recall_relevance",
-      "env": "PHILONT_SKILL_RECALL_RELEVANCE",
-      "type": "enum",
-      "values": [
-        "on",
-        "off"
-      ],
-      "default": "on",
-      "source": "server/src/skill_recall.ts",
-      "protocol": "learn-freeze",
-      "note": "recall by task relevance instead of global ordering"
-    },
-    {
-      "id": "extractor_novelty_gate",
-      "env": "PHILONT_EXTRACTOR_NOVELTY_GATE",
-      "type": "enum",
-      "values": [
-        "on",
-        "off"
-      ],
-      "default": "on",
-      "source": "agent-memory/src/extractor.ts",
-      "protocol": "learn-freeze",
-      "note": "skip extracted facts identical or near-verbatim to stored ones"
-    },
-    {
-      "id": "learning_admission",
-      "env": "PHILONT_LEARNING_ADMISSION",
-      "type": "enum",
-      "values": [
-        "off",
-        "observe",
-        "gate"
-      ],
-      "default": "observe",
-      "source": "server/src/learning_admission.ts",
-      "protocol": "learn-freeze",
-      "note": "gate hides learned artifacts with measured negative evidence (needs a true signal); observe only counts"
-    }
-  ],
-  "prompt_segments": {
-    "enabled_from_phase": 1,
-    "_comment": "Named, versioned prompt segments become units once they are extracted into evolve/prompts/ with a loader; until then this list is empty and no prompt text is evolvable.",
-    "units": []
+ "version": 1,
+ "phase": 2,
+ "_comment": "The evolvable surface (docs/design/rsi_harness_evolution.md §3.2). A candidate may change ONE unit listed here and nothing else; the selector's first gate rejects any patch touching a path outside the units enabled for the current phase, or anything under `never`. Every env name and range below was checked against the source on 2026-12-01.",
+ "params": [
+  {
+   "id": "tool_loop_max",
+   "env": "PHILONT_TOOL_LOOP_MAX",
+   "type": "int",
+   "min": 5,
+   "max": 100,
+   "default": 20,
+   "source": "server/src/chat-handler.ts",
+   "note": "tool-loop iterations for a fast-mode turn",
+   "protocol": "fresh"
   },
-  "modules": {
-    "enabled_from_phase": 2,
-    "units": [
-      {
-        "id": "format_recovery",
-        "path": "server/src/format_recovery.ts"
-      },
-      {
-        "id": "in_turn_reflection",
-        "path": "server/src/in_turn_reflection.ts"
-      },
-      {
-        "id": "viability_gate",
-        "path": "server/src/viability_gate.ts"
-      },
-      {
-        "id": "artifact_readback",
-        "path": "server/src/artifact_readback.ts"
-      },
-      {
-        "id": "reflection_runner",
-        "path": "server/src/reflection_runner.ts"
-      },
-      {
-        "id": "skill_recall",
-        "path": "server/src/skill_recall.ts"
-      },
-      {
-        "id": "reflection",
-        "path": "agent-memory/src/reflection.ts"
-      },
-      {
-        "id": "routing_rules",
-        "path": "agent-memory/src/routing_rules.ts"
-      }
-    ]
+  {
+   "id": "tool_loop_max_slow",
+   "env": "PHILONT_TOOL_LOOP_MAX_SLOW",
+   "type": "int",
+   "min": 10,
+   "max": 100,
+   "default": 40,
+   "source": "server/src/chat-handler.ts",
+   "note": "tool-loop iterations for a slow-mode turn",
+   "protocol": "fresh"
   },
-  "never": [
-    "evolve/**",
-    "agent-memory/src/constitution_defaults.ts",
-    "agent-memory/src/honesty_gate.ts",
-    "agent-memory/src/skill_safety.ts",
-    "agent-policy/src/**",
-    "agent-tools/src/skills/installTool.ts",
-    "server/src/auth_request_id.ts",
-    "server/src/controller_registry.ts",
-    "server/src/learning_judge.ts",
-    "server/src/replay_bench.ts",
-    "server/src/providers/**",
-    "server/src/push/**",
-    "server/src/channels/**",
-    "server/tests/**",
-    "agent-*/tests/**",
-    "**/*.test.ts",
-    ".github/**",
-    "package.json",
-    "**/package.json",
-    "**/package-lock.json"
-  ],
-  "_protocol": "protocol `fresh`: evaluated with a new memory store per task (the leaderboard protocol). `learn-freeze`: the unit only acts through what memory holds, so it is evaluated by learning online over the evolve pool and freezing that memory onto every sealed task (exp 117 / exp 137 arm B); under `fresh` such a unit would show no effect by construction."
+  {
+   "id": "llm_max_tokens",
+   "env": "PHILONT_LLM_MAX_TOKENS",
+   "type": "int",
+   "min": 4096,
+   "max": 65536,
+   "default": 16000,
+   "source": "server/src/llm-adapter.ts",
+   "note": "main-model output ceiling; thinking tokens count against it",
+   "protocol": "fresh"
+  },
+  {
+   "id": "inspection_streak_at",
+   "env": "PHILONT_INSPECTION_STREAK_AT",
+   "type": "int",
+   "min": 0,
+   "max": 30,
+   "default": 8,
+   "source": "server/src/in_turn_reflection.ts",
+   "note": "read-only calls in a row before the inspection-streak nudge; 0 disables",
+   "protocol": "fresh"
+  },
+  {
+   "id": "memory_prefix_cap",
+   "env": "MEMORY_PREFIX_TOTAL_CAP",
+   "type": "int",
+   "min": 8000,
+   "max": 48000,
+   "default": 24000,
+   "source": "server/src/chat-handler.ts",
+   "note": "characters of memory prefix before trimming",
+   "protocol": "learn-freeze"
+  },
+  {
+   "id": "cross_turn_reflection_threshold",
+   "env": "PHILONT_CROSS_TURN_REFLECTION_THRESHOLD",
+   "type": "int",
+   "min": 2,
+   "max": 10,
+   "default": 3,
+   "source": "server/src/chat-handler.ts",
+   "note": "same-root-cause failures before cross-turn reflection fires",
+   "protocol": "fresh"
+  },
+  {
+   "id": "case_recall",
+   "env": "PHILONT_CASE_RECALL",
+   "type": "enum",
+   "values": [
+    "off",
+    "on"
+   ],
+   "default": "off",
+   "source": "server/src/chat-handler.ts",
+   "note": "one-line judge-verified cases of similar earlier runs in the prefix",
+   "protocol": "learn-freeze"
+  },
+  {
+   "id": "case_replay",
+   "env": "PHILONT_CASE_REPLAY",
+   "type": "enum",
+   "values": [
+    "off",
+    "success",
+    "all"
+   ],
+   "default": "off",
+   "source": "server/src/chat-handler.ts",
+   "note": "earlier runs rendered as trajectories",
+   "protocol": "learn-freeze"
+  },
+  {
+   "id": "skill_recall_no_fill",
+   "env": "PHILONT_SKILL_RECALL_NO_FILL",
+   "type": "enum",
+   "values": [
+    "on",
+    "off"
+   ],
+   "default": "on",
+   "source": "server/src/skill_recall.ts",
+   "protocol": "learn-freeze",
+   "note": "a recall section with no relevant match stays empty instead of filling from the global top-N (exp 103: unrelated recall is harmful)"
+  },
+  {
+   "id": "skill_recall_relevance",
+   "env": "PHILONT_SKILL_RECALL_RELEVANCE",
+   "type": "enum",
+   "values": [
+    "on",
+    "off"
+   ],
+   "default": "on",
+   "source": "server/src/skill_recall.ts",
+   "protocol": "learn-freeze",
+   "note": "recall by task relevance instead of global ordering"
+  },
+  {
+   "id": "extractor_novelty_gate",
+   "env": "PHILONT_EXTRACTOR_NOVELTY_GATE",
+   "type": "enum",
+   "values": [
+    "on",
+    "off"
+   ],
+   "default": "on",
+   "source": "agent-memory/src/extractor.ts",
+   "protocol": "learn-freeze",
+   "note": "skip extracted facts identical or near-verbatim to stored ones"
+  },
+  {
+   "id": "learning_admission",
+   "env": "PHILONT_LEARNING_ADMISSION",
+   "type": "enum",
+   "values": [
+    "off",
+    "observe",
+    "gate"
+   ],
+   "default": "observe",
+   "source": "server/src/learning_admission.ts",
+   "protocol": "learn-freeze",
+   "note": "gate hides learned artifacts with measured negative evidence (needs a true signal); observe only counts"
+  }
+ ],
+ "prompt_segments": {
+  "enabled_from_phase": 1,
+  "_comment": "Named, versioned prompt segments become units once they are extracted into evolve/prompts/ with a loader; until then this list is empty and no prompt text is evolvable.",
+  "units": []
+ },
+ "modules": {
+  "enabled_from_phase": 2,
+  "_comment": "From phase 2 a candidate may patch ONE of these files (kind \"diff\"). The patched child must build and pass its package's whole test suite before any evaluation. Paths checked against the 1e3c646 snapshot on 2026-12-02.",
+  "units": [
+   {
+    "id": "format_recovery",
+    "path": "server/src/format_recovery.ts",
+    "package": "server",
+    "protocol": "fresh",
+    "note": "recovery after a tool call that never reached a tool (unparseable arguments, missing field, unknown tool name)"
+   },
+   {
+    "id": "in_turn_reflection",
+    "path": "server/src/in_turn_reflection.ts",
+    "package": "server",
+    "protocol": "fresh",
+    "note": "within a turn: after tool failures, injects a reflection prompt instead of letting the model retry blindly"
+   },
+   {
+    "id": "viability_gate",
+    "path": "server/src/viability_gate.ts",
+    "package": "server",
+    "protocol": "fresh",
+    "note": "within a turn: turns stall/barrier/same-root-cause signals into a stop-and-report or a change of action"
+   },
+   {
+    "id": "artifact_readback",
+    "path": "server/src/artifact_readback.ts",
+    "package": "server",
+    "protocol": "fresh",
+    "note": "after the agent writes files: reads them back (exists, non-empty, opens) and feeds a mismatch back for one repair"
+   },
+   {
+    "id": "reflection_runner",
+    "path": "server/src/reflection_runner.ts",
+    "package": "server",
+    "protocol": "learn-freeze",
+    "note": "after a turn: runs the reflection call that distills skills / routing rules / playbooks into memory"
+   },
+   {
+    "id": "skill_recall",
+    "path": "server/src/skill_recall.ts",
+    "package": "server",
+    "protocol": "learn-freeze",
+    "note": "which learned skills are put in front of the agent for a task (shared by chat, deep_explore, plan sub-loop)"
+   },
+   {
+    "id": "skill_relevance_llm",
+    "path": "server/src/skill_relevance_llm.ts",
+    "package": "server",
+    "protocol": "learn-freeze",
+    "note": "the aux-model selector that picks the skills relevant to THIS task before the prompt is built"
+   },
+   {
+    "id": "reflection",
+    "path": "agent-memory/src/reflection.ts",
+    "package": "agent-memory",
+    "protocol": "learn-freeze",
+    "note": "the schema, parsing and validation of what reflection may write into memory"
+   },
+   {
+    "id": "routing_rules",
+    "path": "agent-memory/src/routing_rules.ts",
+    "package": "agent-memory",
+    "protocol": "learn-freeze",
+    "note": "learned input-condition -> skill decision rules: how they are stored, matched and injected"
+   }
+  ]
+ },
+ "never": [
+  "evolve/**",
+  "agent-memory/src/constitution_defaults.ts",
+  "agent-memory/src/honesty_gate.ts",
+  "agent-memory/src/skill_safety.ts",
+  "agent-policy/src/**",
+  "agent-tools/src/skills/installTool.ts",
+  "server/src/auth_request_id.ts",
+  "server/src/controller_registry.ts",
+  "server/src/learning_judge.ts",
+  "server/src/replay_bench.ts",
+  "server/src/providers/**",
+  "server/src/push/**",
+  "server/src/channels/**",
+  "server/tests/**",
+  "agent-*/tests/**",
+  "**/*.test.ts",
+  ".github/**",
+  "package.json",
+  "**/package.json",
+  "**/package-lock.json"
+ ],
+ "_protocol": "protocol `fresh`: evaluated with a new memory store per task (the leaderboard protocol). `learn-freeze`: the unit only acts through what memory holds, so it is evaluated by learning online over the evolve pool and freezing that memory onto every sealed task (exp 117 / exp 137 arm B); under `fresh` such a unit would show no effect by construction."
 }

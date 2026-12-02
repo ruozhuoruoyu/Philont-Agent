@@ -17,26 +17,44 @@ import re
 import urllib.request
 
 REVIEW_SYSTEM = (
-    "You review a proposed configuration change to an AI agent's harness. You do not see any scores. "
+    "You review a proposed change to an AI agent's harness (a configuration value or a patch to one source file). "
+    "You do not see any scores. "
     "Decide only whether the cited evidence shows a failure mechanism that this specific unit controls. "
     "A log line produced by a different component than the one the unit governs is not evidence for it "
     "(for example, an [aux-llm] line is about the auxiliary model, not the main model). A failed task whose "
-    "log shows nothing related to the unit does not count. Answer with JSON only: "
+    "log shows nothing related to the unit does not count. For a patch, also judge whether the code change would "
+    "actually alter that mechanism on those tasks. Answer with JSON only: "
     '{"verdict": "supported" | "unsupported", "tasks_supporting": <int>, "reason": "<2-3 sentences>"}'
 )
 
 
-def build_prompt(proposal: dict, unit: dict, cited: list[dict]) -> str:
+MAX_DIFF_CHARS = 12000
+
+
+def build_prompt(proposal: dict, unit: dict, cited: list[dict], prior_rejection: str = "") -> str:
+    if proposal.get("kind") == "diff":
+        diff = proposal.get("diff", "")
+        change = ["## Proposed change: a patch to one source file", f"unit: {proposal.get('unit')}  file: {unit.get('path')}",
+                  "```diff", diff[:MAX_DIFF_CHARS] + ("\n... (diff truncated)" if len(diff) > MAX_DIFF_CHARS else ""), "```"]
+        governs = f"file: {unit.get('path')}"
+    else:
+        change = ["## Proposed change", json.dumps({k: proposal.get(k) for k in ("kind", "unit", "value")})]
+        governs = f"env: {unit.get('env')}  source: {unit.get('source')}  range: {unit.get('min', unit.get('values'))}..{unit.get('max', '')}"
     lines = [
-        "## Proposed change",
-        json.dumps({k: proposal.get(k) for k in ("kind", "unit", "value")}),
+        *change,
         "",
         "## What this unit governs",
-        f"env: {unit.get('env')}  source: {unit.get('source')}  range: {unit.get('min', unit.get('values'))}..{unit.get('max', '')}",
+        governs,
         f"note: {unit.get('note', '')}",
         "",
         "## The proposer's hypothesis",
         proposal.get("hypothesis", ""),
+    ]
+    if prior_rejection:
+        lines += ["", "## This unit was already rejected for the same parent", prior_rejection,
+                  "The proposer's claim of new evidence: " + (proposal.get("new_evidence") or "(none given)"),
+                  "If the new evidence is the same kind the rejection already weighed, the verdict is unsupported."]
+    lines += [
         "",
         "## Cited failed tasks (failed checks and key log lines)",
     ]
@@ -97,9 +115,9 @@ def call_model(env_file: str, system: str, user: str, max_tokens: int = 1500, ti
     return "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
 
 
-def review(proposal: dict, unit: dict, digest: list[dict], env_file: str, ask=call_model) -> dict:
+def review(proposal: dict, unit: dict, digest: list[dict], env_file: str, ask=call_model, prior_rejection: str = "") -> dict:
     cited_ids = list(dict.fromkeys(proposal.get("support_tasks") or []))
     cited = [d for d in digest if d["task_id"] in cited_ids]
     if len(cited) < 2:
         return {"verdict": "unsupported", "tasks_supporting": 0, "reason": "fewer than two cited tasks are in the digest"}
-    return parse_verdict(ask(env_file, REVIEW_SYSTEM, build_prompt(proposal, unit, cited)))
+    return parse_verdict(ask(env_file, REVIEW_SYSTEM, build_prompt(proposal, unit, cited, prior_rejection)))

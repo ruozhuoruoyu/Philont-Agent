@@ -6,12 +6,14 @@
   loop.py approve <candidate id>   the owner's yes: the accepted candidate becomes the parent
 
 Gates, in order; the first failure rejects (non-compensatory):
-  proposal   the proposer wrote a parseable candidate (kind "none" is recorded, not an error)
+  proposal   the proposer wrote a parseable candidate; kind "none" is recorded as a FINDING (the dominant failure
+             is not controlled by anything on the surface, and what would control it)
   surface    the change is one unit of evolve/surface.json, in range, not on the never list
   support    ≥2 distinct tasks the parent really failed are cited
   review     a separate model call, blind to scores, finds that ≥2 cited tasks' logs show the mechanism the unit controls
   screen     open screen pool: the child loses at most 2 more tasks than it wins against the parent
-  code       the env the candidate sets is read by the parent's checkout (else it is a no-op)
+  code       param: the env it sets is read by the parent's checkout (else a no-op). diff: the patched child checkout
+             applies, type-checks and passes its package's test suites (run after review: it costs a build)
   protocol   a unit marked learn-freeze in surface.json acts only through memory: the child learns online over the
              evolve pool and its frozen memory is used on the sealed pool, against the parent's learn-freeze
              baseline; the screen gate then reads the screen tasks from the learn phase itself
@@ -25,6 +27,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -68,7 +71,45 @@ def evaluate_run(s: dict, name: str, pool_key: str, seeds: int, overrides: dict[
 
 
 def unit_of(surface: dict, candidate: dict) -> dict:
-    return next((p for p in surface.get("params", []) if p["id"] == candidate.get("unit")), {"id": candidate.get("unit")})
+    uid = candidate.get("unit")
+    if candidate.get("kind") == "diff":
+        return next((u for u in surface.get("modules", {}).get("units", []) if u["id"] == uid), {"id": uid})
+    return next((p for p in surface.get("params", []) if p["id"] == uid), {"id": uid})
+
+
+def _run(cmd: list[str], cwd: str, timeout: int) -> tuple[bool, str]:
+    try:
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False, f"{' '.join(cmd)}: timed out after {timeout}s"
+    tail = "\n".join((p.stdout + "\n" + p.stderr).strip().splitlines()[-25:])
+    return p.returncode == 0, tail
+
+
+def build_gate(cid: str, unit: dict, diff: str, parent_dir: str) -> tuple[bool, str, str]:
+    """A patch candidate becomes a child checkout: a copy of the parent with the patch applied. It must type-check
+    and pass its package's whole test suite (and the server's, which consumes agent-memory) before any task is
+    spent on it. Returns (ok, why, child_dir); a failed child is deleted, its build log kept."""
+    child = os.path.join(HOME, "children", cid)
+    log = os.path.join(HOME, "children", f"{cid}.build.log")
+    os.makedirs(os.path.dirname(child), exist_ok=True)
+    subprocess.run(["cp", "-a", parent_dir, child], check=True)
+    patch = os.path.join(HOME, "children", f"{cid}.diff")
+    with open(patch, "w") as f:
+        f.write(diff)
+    steps = [(["git", "apply", "--whitespace=nowarn", patch], child, 60)]
+    if unit.get("package") == "agent-memory":
+        steps.append((["npm", "test"], os.path.join(child, "agent-memory"), 1800))  # tsc (rebuilds dist) + tests
+    steps += [(["npx", "tsc", "--noEmit", "-p", "."], os.path.join(child, "server"), 600),
+              (["npm", "test"], os.path.join(child, "server"), 2400)]
+    with open(log, "w") as lf:
+        for cmd, cwd, t in steps:
+            ok, tail = _run(cmd, cwd, t)
+            lf.write(f"$ {' '.join(cmd)}  (in {os.path.relpath(cwd, child) or '.'})\n{tail}\n\n")
+            if not ok:
+                shutil.rmtree(child, ignore_errors=True)
+                return False, f"`{' '.join(cmd)}` failed: {tail.splitlines()[-1] if tail else ''} (log {log})", ""
+    return True, "patch applies, type-checks and passes the test suites", child
 
 
 def code_gate(unit: dict, parent_dir: str) -> tuple[bool, str]:
@@ -152,17 +193,28 @@ def cmd_step(a) -> None:
     stamp = time.strftime("%m%d-%H%M%S")
     ws = os.path.join(HOME, "proposer", stamp, "ws")
     contrast = [os.path.join(HOME, "runs", runs["learn"])] if runs.get("learn") else []
-    proposer.write_bundle(ws, surface, pov, summary, proposer.failure_digest(evolve_dir, contrast_dirs=contrast), arch.all(), TIMEOUT)
+    proposer.write_bundle(ws, surface, pov, summary, proposer.failure_digest(evolve_dir, contrast_dirs=contrast), arch.all(), TIMEOUT,
+                          parent_dir=s["base_dir"], parent_id=pid)
     text = proposer.run_proposer(s["base_dir"], s["base_env"], ws, os.path.dirname(ws), int(surface.get("phase", 1)))
     prop = proposer.parse_proposal(text)
     if prop is None:
         print(json.dumps({"result": "no-proposal", "workspace": ws}))
         return
-    candidate = {k: prop[k] for k in ("kind", "unit", "value", "diff") if k in prop}
+    candidate = {k: prop[k] for k in ("kind", "unit", "value") if k in prop}
+    if candidate.get("kind") == "diff":
+        # The diff is computed from the files, never taken from the proposer's JSON.
+        candidate["diff"] = proposer.candidate_diff(ws, unit_of(surface, candidate).get("path", ""))
+        prop["diff"] = candidate["diff"]
     cid = arch.add(candidate, pid, prop.get("hypothesis", ""), prop.get("predicted", ""))
     if prop.get("kind") == "none":
-        arch.set_status(cid, "none-proposed")
-        print(json.dumps({"result": "none", "id": cid, "why": prop.get("hypothesis", "")}))
+        # A finding: the dominant failure is not controlled by anything on the surface. Recorded for the owner
+        # and shown to later proposers; it is what tells us which unit the surface should gain.
+        arch.set_status(cid, "finding", needs=prop.get("needs", ""), support_tasks=prop.get("support_tasks", []))
+        print(json.dumps({"result": "finding", "id": cid, "why": prop.get("hypothesis", ""), "needs": prop.get("needs", "")}))
+        return
+    if candidate.get("kind") == "diff" and not candidate["diff"]:
+        arch.record_gate(cid, "surface", False, "kind diff but candidate/ holds no edit to the unit's file")
+        print(json.dumps({"result": "rejected", "id": cid, "gate": "surface", "why": "no edit"}))
         return
 
     v = check_candidate(candidate, surface)
@@ -176,15 +228,22 @@ def cmd_step(a) -> None:
         print(json.dumps({"result": "rejected", "id": cid, "gate": "support", "why": why}))
         return
     unit = unit_of(surface, candidate)
-    ok, why = code_gate(unit, s["base_dir"])
-    arch.record_gate(cid, "code", ok, why)
-    if not ok:
-        print(json.dumps({"result": "rejected", "id": cid, "gate": "code", "why": why}))
-        return
-    rv = review.review(prop, unit, proposer.failure_digest(evolve_dir, max_tasks=10**6), s["base_env"])
+    prior = proposer.closed_units([r for r in arch.all() if r["id"] != cid], pid).get(unit["id"], "")
+    rv = review.review(prop, unit, proposer.failure_digest(evolve_dir, max_tasks=10**6), s["base_env"], prior_rejection=prior)
     arch.record_gate(cid, "review", rv["verdict"] == "supported", f"{rv['verdict']} ({rv['tasks_supporting']} tasks): {rv.get('reason', '')}")
     if rv["verdict"] != "supported":
         print(json.dumps({"result": "rejected", "id": cid, "gate": "review", "why": rv.get("reason", "")}))
+        return
+    # Code gate after the review: building a patched child costs a copy and two test suites, so only
+    # candidates whose evidence holds up get one.
+    child_dir = s["base_dir"]
+    if candidate["kind"] == "diff":
+        ok, why, child_dir = build_gate(cid, unit, candidate["diff"], s["base_dir"])
+    else:
+        ok, why = code_gate(unit, s["base_dir"])
+    arch.record_gate(cid, "code", ok, why)
+    if not ok:
+        print(json.dumps({"result": "rejected", "id": cid, "gate": "code", "why": why}))
         return
     if a.dry_run:
         arch.set_status(cid, "dry-run-stopped")
@@ -198,7 +257,7 @@ def cmd_step(a) -> None:
             sys.exit("parent lacks learn-freeze baselines (learn, sealed_learned): run `loop.py baseline`")
         # Screen on the learn phase itself: the screen tasks are part of the learning stream, so the child's
         # learn run already holds them — no extra runs before deciding whether the sealed phase is worth it.
-        evaluate_run(s, f"{cid}-sealed", "sealed", 2, child_ov, s["base_dir"], protocol, phase="learn")
+        evaluate_run(s, f"{cid}-sealed", "sealed", 2, child_ov, child_dir, protocol, phase="learn")
         with open(s["pools"]["screen"]) as f:
             screen_ids = set(json.load(f)["task_ids"])
         parent_learn = {t: r for t, r in open_rows(runs["learn"]).items() if t in screen_ids}
@@ -206,7 +265,7 @@ def cmd_step(a) -> None:
         pr = stats.paired(parent_learn, child_learn)
         parent_sealed, child_name = runs["sealed_learned"], f"{cid}-sealed"
     else:
-        evaluate_run(s, f"{cid}-screen", "screen", 1, child_ov, s["base_dir"])
+        evaluate_run(s, f"{cid}-screen", "screen", 1, child_ov, child_dir)
         pr = stats.paired(open_rows(runs["screen"]), open_rows(f"{cid}-screen"))
         parent_sealed, child_name = runs["sealed"], f"{cid}-sealed"
     screen_ok = pr.losses - pr.wins <= 2
@@ -214,7 +273,7 @@ def cmd_step(a) -> None:
     if not screen_ok:
         print(json.dumps({"result": "rejected", "id": cid, "gate": "screen"}))
         return
-    evaluate_run(s, child_name, "sealed", 2, child_ov, s["base_dir"], protocol, phase="test")
+    evaluate_run(s, child_name, "sealed", 2, child_ov, child_dir, protocol, phase="test")
     d = evaluate_compare(s, parent_sealed, child_name)
     arch.record_gate(cid, "sealed", d["accept"], f"{protocol}: " + "; ".join(d["reasons"]))
     if not d["accept"]:
@@ -222,7 +281,7 @@ def cmd_step(a) -> None:
         return
     child_runs = ({"learn": f"{cid}-sealed-learn", "sealed_learned": [f"{cid}-sealed"]} if protocol == "learn-freeze"
                   else {"screen": f"{cid}-screen", "sealed": [f"{cid}-sealed"]})
-    arch.set_status(cid, "accepted-pending-owner", overrides=child_ov, protocol=protocol, runs=child_runs)
+    arch.set_status(cid, "accepted-pending-owner", overrides=child_ov, protocol=protocol, runs=child_runs, base_dir=child_dir)
     report = os.path.join(HOME, "reports", f"{cid}.md")
     os.makedirs(os.path.dirname(report), exist_ok=True)
     row = arch.get(cid)
@@ -242,6 +301,7 @@ def cmd_approve(a) -> None:
     if not row or row.get("status") != "accepted-pending-owner":
         sys.exit(f"{a.cid} is not waiting for approval (status={row and row.get('status')})")
     s["parent"] = {"id": a.cid, "overrides": row["overrides"]}
+    s["base_dir"] = row.get("base_dir") or s["base_dir"]  # a patch candidate's child checkout becomes the parent
     # Only the runs made under the accepted candidate's own protocol carry over; the other protocol's baselines
     # describe the old parent and are rebuilt by the next `baseline`.
     s["parent_runs"] = dict(row["runs"])

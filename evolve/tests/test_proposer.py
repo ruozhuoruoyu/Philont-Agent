@@ -67,7 +67,7 @@ class Proposal(unittest.TestCase):
         t = proposer.PROPOSER_TASK.format(phase=1)
         self.assertIn("proposal.json", t)
         self.assertIn("support_tasks", t)
-        self.assertIn("TWO different failed tasks", t)
+        self.assertIn("at least TWO failed tasks", t)
 
 
 
@@ -137,6 +137,101 @@ class ContrastAndPriors(unittest.TestCase):
                 self.assertIn("CANDIDATE SET, not the prompt", f.read())
         self.assertIn("priors.md", proposer.PROPOSER_TASK)
         self.assertIn("read it first", proposer.PROPOSER_TASK)
+
+
+class FindingsClosedUnitsAndPatches(unittest.TestCase):
+    """2026-12-02: two steps in a row re-proposed tool_loop_max_slow after it was rejected. Of the parent's 30
+    failures 28 were false completions and 3 ran into the wall; no param controls the former, so the proposer
+    stretched the one knob it could link to the latter, reworded to escape 'rejected for the same reason'."""
+
+    def test_evidence_names_the_dominant_failure_class(self):
+        digest = [{"task_id": f"t{i}", "completed": True, "sec": 300} for i in range(5)] + \
+                 [{"task_id": "w", "completed": False, "sec": 1150}, {"task_id": "x", "completed": False, "sec": 200}]
+        lines = proposer.failure_classes(digest, 1200)
+        self.assertTrue(lines[0].startswith("- 5 of 7: the agent finished and marked the task complete"))
+        self.assertTrue(lines[1].startswith("- 1 of 7: ended within 200 s"))
+        self.assertIn("1 of 7: other", lines[2])
+
+    def test_a_rejection_closes_the_unit_for_that_parent(self):
+        rows = [
+            {"id": "c1", "parent": "root", "candidate": {"kind": "param", "unit": "tool_loop_max_slow"}, "status": "rejected:review",
+             "gates": [{"gate": "review", "passed": False, "detail": "aborts are wall-clock, not iterations"}]},
+            {"id": "c2", "parent": "other", "candidate": {"kind": "param", "unit": "llm_max_tokens"}, "status": "rejected:review",
+             "gates": [{"gate": "review", "passed": False, "detail": "x"}]},
+            {"id": "c3", "parent": "root", "candidate": {"kind": "none"}, "status": "finding", "hypothesis": "false completions",
+             "needs": "a pre-completion state check"},
+        ]
+        self.assertEqual(proposer.closed_units(rows, "root"), {"tool_loop_max_slow": "aborts are wall-clock, not iterations"})
+        md = proposer.render_archive(rows, "root")
+        self.assertIn("A rejection closes the UNIT", md)
+        self.assertIn("- tool_loop_max_slow: aborts are wall-clock", md)
+        self.assertNotIn("- llm_max_tokens:", md.split("## All candidates")[0])  # another parent's rejection
+        self.assertIn("needs: a pre-completion state check", md)
+
+    def test_the_task_values_none_and_asks_for_new_evidence(self):
+        t = proposer.PROPOSER_TASK.format(phase=2)
+        self.assertIn("valued result", t)
+        self.assertIn("new_evidence", t)
+        self.assertIn("`patch` tool", t)
+        self.assertIn("MOST failed tasks", t)
+
+    def test_a_module_edit_becomes_a_repo_relative_diff_the_surface_accepts(self):
+        from evolve.evolver.surface import check_candidate
+        surface = load_surface()
+        unit = next(u for u in surface["modules"]["units"] if u["id"] == "skill_relevance_llm")
+        with tempfile.TemporaryDirectory() as d:
+            parent = os.path.join(d, "parent")
+            os.makedirs(os.path.join(parent, "server", "src"))
+            for u in surface["modules"]["units"]:
+                os.makedirs(os.path.dirname(os.path.join(parent, u["path"])), exist_ok=True)
+                with open(os.path.join(parent, u["path"]), "w") as f:
+                    f.write("const a = 1;\nconst b = 2;\n")
+            ws = os.path.join(d, "ws")
+            proposer.write_bundle(ws, surface, {}, {}, [], [], 1200, parent_dir=parent)
+            self.assertEqual(proposer.candidate_diff(ws, unit["path"]), "")  # untouched: no diff
+            with open(os.path.join(ws, "candidate", unit["path"]), "w") as f:
+                f.write("const a = 1;\nconst b = 3;\n")
+            diff = proposer.candidate_diff(ws, unit["path"])
+            self.assertTrue(diff.startswith(f"diff --git a/{unit['path']} b/{unit['path']}"))
+            self.assertIn(f"+++ b/{unit['path']}", diff)
+            self.assertIn("+const b = 3;", diff)
+            v = check_candidate({"kind": "diff", "unit": "skill_relevance_llm", "diff": diff}, surface)
+            self.assertTrue(v.ok, v.reason)
+            other = diff.replace(unit["path"], "server/src/chat-handler.ts")
+            self.assertFalse(check_candidate({"kind": "diff", "unit": "skill_relevance_llm", "diff": other}, surface).ok)
+
+    def test_review_of_a_patch_shows_the_diff_and_the_earlier_rejection(self):
+        from evolve.evolver import review
+        unit = {"id": "in_turn_reflection", "path": "server/src/in_turn_reflection.ts", "note": "after tool failures"}
+        prop = {"kind": "diff", "unit": "in_turn_reflection", "diff": "diff --git a/x b/x\n+check state", "hypothesis": "h",
+                "new_evidence": "logs show"}
+        p = review.build_prompt(prop, unit, [], prior_rejection="wall-clock, not iterations")
+        self.assertIn("+check state", p)
+        self.assertIn("already rejected for the same parent", p)
+        self.assertIn("logs show", p)
+
+
+class BuildGate(unittest.TestCase):
+    def test_a_patch_that_does_not_apply_is_rejected_and_its_child_removed(self):
+        import subprocess
+        from evolve.evolver import loop
+        with tempfile.TemporaryDirectory() as d:
+            parent = os.path.join(d, "parent")
+            os.makedirs(os.path.join(parent, "server", "src"))
+            with open(os.path.join(parent, "server", "src", "m.ts"), "w") as f:
+                f.write("const a = 1;\n")
+            subprocess.run(["git", "init", "-q"], cwd=parent, check=True)
+            old = loop.HOME
+            loop.HOME = os.path.join(d, "home")
+            try:
+                bad = "diff --git a/server/src/m.ts b/server/src/m.ts\n--- a/server/src/m.ts\n+++ b/server/src/m.ts\n@@ -1 +1 @@\n-const z = 9;\n+const z = 8;\n"
+                ok, why, child = loop.build_gate("c-x", {"package": "server"}, bad, parent)
+            finally:
+                loop.HOME = old
+            self.assertFalse(ok)
+            self.assertIn("git apply", why)
+            self.assertEqual(child, "")
+            self.assertFalse(os.path.exists(os.path.join(d, "home", "children", "c-x")))
 
 
 if __name__ == "__main__":

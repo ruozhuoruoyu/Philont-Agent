@@ -60,8 +60,9 @@ class SurfaceGate(unittest.TestCase):
 
     def test_module_units_stay_closed_until_their_phase(self):
         c = {"kind": "diff", "unit": "format_recovery", "diff": diff_for("server/src/format_recovery.ts")}
-        self.assertFalse(check_candidate(c, self.s).ok)  # manifest is at phase 1, modules open at 2
+        self.assertFalse(check_candidate(c, {**self.s, "phase": 1}).ok)  # modules open at phase 2
         self.assertTrue(check_candidate(c, {**self.s, "phase": 2}).ok)
+        self.assertEqual(self.s["phase"], 2)  # opened 2026-12-02 (owner: "停，改")
 
     def test_a_diff_may_touch_only_its_own_unit_and_never_the_never_list(self):
         s2 = {**self.s, "phase": 2}
