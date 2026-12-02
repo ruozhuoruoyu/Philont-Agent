@@ -200,6 +200,9 @@ Common fields for A and B:
   "support_tasks": ["<task_id>", "<task_id>", ...]   (at least two failed tasks whose logs show the mechanism)
   "new_evidence": "<only when re-proposing a unit listed as already rejected: what this evidence shows that the
                    rejection did not consider>"
+Write proposal.json EARLY — as soon as you have a hypothesis and the support tasks — and overwrite it as the work
+firms up: a turn that runs out of time with a finished patch and no proposal.json is lost. The `patch` tool takes
+{{"path", "mode": "replace", "oldText", "newText"}}; oldText must be unique in the file.
 Write the object with writeFile to proposal.json and nothing else in that file. Then reply with one line."""
 
 
@@ -227,14 +230,20 @@ def write_bundle(ws: str, surface: dict, parent_overrides: dict[str, str], summa
     shutil.copyfile(PRIORS, os.path.join(ws, "priors.md"))
 
 
-def run_proposer(philont_dir: str, env_file: str, ws: str, out_dir: str, phase: int, timeout: int = 1800) -> str:
+# Phase 2 proposals read a 2,000-line module and patch it; the first two phase-2 steps (2026-12-02) ran out of
+# the default 20-minute turn with a finished patch and no proposal.json. One hour, granted the same way the
+# long-task benchmarks grant it.
+PROPOSER_TURN_SEC = 3600
+
+
+def run_proposer(philont_dir: str, env_file: str, ws: str, out_dir: str, phase: int, timeout: int = PROPOSER_TURN_SEC) -> str:
     """Run philont headless in the bundle workspace; return the proposal.json text ('' when none was written)."""
     server = os.path.join(philont_dir, "server")
     home = os.path.join(out_dir, "home")
     os.makedirs(home, exist_ok=True)
     env = {**os.environ, "HOME": home, "USERPROFILE": home, "PHILONT_HOME": home, "PHILONT_ROOT": home,
            "PHILONT_AUTONOMOUS": "0", "TELEGRAM_ENABLED": "0", "WECHAT_ENABLED": "0", "PHILONT_MCP_BROWSER": "0",
-           "PHILONT_ENV_FILE": os.path.abspath(env_file)}
+           "PHILONT_ENV_FILE": os.path.abspath(env_file), "PHILONT_TURN_HARD_DEADLINE_MS": str(timeout * 1000)}
     cmd = ["node", os.path.join(server, "node_modules", "tsx", "dist", "cli.mjs"), os.path.join(server, "src", "headless.ts"),
            "--task", PROPOSER_TASK.format(phase=phase), "--workspace", ws, "--output", out_dir,
            "--timeout", str(timeout), "--memory-db", os.path.join(out_dir, "memory.sqlite"), "--preamble", "none"]
