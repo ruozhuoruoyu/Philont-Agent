@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed (2026-12-02 — skill recall saw only the preamble of long messages)
+
+- **The aux skill selector now sees the end of a long message, where the ask usually is.** It read
+  `query.slice(0, 1200)`; on AppWorld the instruction starts at char 2129, so every task in a slice got
+  the same skills (exp 137) — task-blind recall, which exp 103/112 measured as harmful. Messages up to
+  2400 chars go in whole; longer ones keep the first 600 and the last 1800 (`taskViewForSelector`).
+
 ### Fixed (2026-12-02 — LLM call timeout sized for the real output ceiling)
 
 - **The per-call LLM timeout now uses the same `PHILONT_LLM_MAX_TOKENS` as the request.** The adapter

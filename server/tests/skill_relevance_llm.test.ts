@@ -250,3 +250,18 @@ test('two empty answers are an answer; a named-unknown reply is not re-asked', a
   );
   assert.equal(unknown, 1);
 });
+
+// exp 137 (2026-12-02): AppWorld's instruction starts at char 2129 of the message; the selector saw only
+// the first 1200 chars and gave every task in a slice the same six skills.
+test('the selector sees the ask at the end of a long message, not only its preamble', async () => {
+  const { taskViewForSelector, TASK_VIEW_CHARS } = await import('../src/skill_relevance_llm.js');
+  const preamble = 'You are an assistant inside AppWorld. Standing instructions. '.repeat(40); // ~2400 chars
+  const msg = `${preamble}\nTask: order the cheapest phone case on amazon for my roommate`;
+  const { user } = buildSkillSelectionPrompt(msg, [{ name: 'amazon-checkout', description: 'buy on amazon' }], 6);
+  assert.match(user, /order the cheapest phone case on amazon/);
+  assert.match(user, /^Task:\nYou are an assistant inside AppWorld/); // the head survives too
+  assert.match(user, /chars omitted/);
+  const view = taskViewForSelector(msg);
+  assert.ok(view.length <= TASK_VIEW_CHARS + 40, `view ${view.length}`);
+  assert.equal(taskViewForSelector('short task'), 'short task'); // untouched below the budget
+});

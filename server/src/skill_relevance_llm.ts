@@ -67,6 +67,25 @@ export function skillRecallLlmEnabled(): boolean {
 /** A message too short to carry a topic tells the selector nothing worth an aux call. */
 const MIN_QUERY_CHARS = 4;
 
+/**
+ * How much of the task the selector sees. Long messages keep their HEAD and their TAIL: the ask usually
+ * comes last, after a preamble (a pasted brief, a benchmark's standing instructions, a carried goal
+ * followed by "Current instruction: ..."). Until 2026-12-02 this was `query.slice(0, 1200)`: on AppWorld
+ * (exp 137) the instruction starts at char 2129, so the selector never saw a single task and handed the
+ * same six skills to every task in a slice — the task-blind global recall that exp 103/112 measured as
+ * harmful.
+ */
+export const TASK_VIEW_CHARS = 2400;
+const TASK_VIEW_HEAD_CHARS = 600;
+
+export function taskViewForSelector(query: string, budget: number = TASK_VIEW_CHARS): string {
+  const q = query.trim();
+  if (q.length <= budget) return q;
+  const head = Math.min(TASK_VIEW_HEAD_CHARS, Math.floor(budget / 4));
+  const tail = budget - head;
+  return `${q.slice(0, head)}\n[... ${q.length - head - tail} chars omitted ...]\n${q.slice(q.length - tail)}`;
+}
+
 export function buildSkillSelectionPrompt(
   query: string,
   candidates: SkillCandidate[],
@@ -85,7 +104,7 @@ export function buildSkillSelectionPrompt(
       'Pick only skills that genuinely bear on THIS task. Fewer is better than padding, and if none of ' +
       'them are relevant output exactly: NONE\n' +
       'Never invent a name that is not on the list.',
-    user: `Task:\n${query.slice(0, 1200)}\n\nSkills:\n${candidates.map(line).join('\n')}`,
+    user: `Task:\n${taskViewForSelector(query)}\n\nSkills:\n${candidates.map(line).join('\n')}`,
   };
 }
 
