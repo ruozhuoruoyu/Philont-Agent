@@ -6,6 +6,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import type { ToolDefinition } from '@agent/policy';
 import type { ReasoningConfig } from '@agent/tools';
 import { resolveProfile, type ProviderProfile } from './providers/index.js';
+import { configuredMaxOutputTokens } from './providers/base.js';
 
 // Anthropic native message format
 export type NativeMessage = Anthropic.MessageParam;
@@ -769,13 +770,7 @@ class AnthropicAdapter implements LLMAdapter {
       // tool_use → agent receives empty → write=0).
       // Default 16000 (thinking 8k + answer/tools 8k). Upper clamp 65536. This is the
       // **base**; the profile may raise it further when reasoning is on (see below).
-      const baseMaxTokens = (() => {
-        const raw = process.env.PHILONT_LLM_MAX_TOKENS;
-        if (!raw) return 16000;
-        const n = parseInt(raw, 10);
-        if (Number.isFinite(n) && n >= 256 && n <= 65536) return n;
-        return 16000;
-      })();
+      const baseMaxTokens = configuredMaxOutputTokens();
       // 2026-06-07: ProviderProfile drives the thinking/reasoning wire-shape and the
       // effective max_tokens for this call. buildReasoningWire ALWAYS pins the thinking
       // field on thinking-capable models (the reasoning_content echo-400 fix), and
@@ -1252,13 +1247,7 @@ class OpenAICompatAdapter implements LLMAdapter {
     // ceiling. Base honours PHILONT_LLM_MAX_TOKENS (default 16000) so reasoning models
     // reached over the OpenAI-compat path (deepseek-native endpoint, kimi) don't have
     // thinking tokens starve the answer.
-    const baseMaxTokens = (() => {
-      const raw = process.env.PHILONT_LLM_MAX_TOKENS;
-      if (!raw) return 16000;
-      const n = parseInt(raw, 10);
-      if (Number.isFinite(n) && n >= 256 && n <= 65536) return n;
-      return 16000;
-    })();
+    const baseMaxTokens = configuredMaxOutputTokens();
     const effReasoning = syntheticToolUse ? { ...opts?.reasoning, enabled: false } : opts?.reasoning;
     const wire = this.profile.buildReasoningWire(this.model, effReasoning);
     const maxTokens = this.profile.resolveMaxTokens(this.model, opts?.reasoning, baseMaxTokens);

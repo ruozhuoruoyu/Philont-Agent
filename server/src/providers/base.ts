@@ -101,6 +101,27 @@ export function envInt(name: string, fallback: number): number {
  * synthetic-turn guard's "disable thinking for this call" compiled to nothing, so every force-continue /
  * auth-resume turn died with the content[].thinking echo 400.
  */
+/** Default main-model output ceiling when PHILONT_LLM_MAX_TOKENS is unset (thinking tokens count against it). */
+export const DEFAULT_MAX_OUTPUT_TOKENS = 16000;
+const MAX_OUTPUT_TOKENS_RANGE = [256, 65536] as const;
+
+/**
+ * The configured main-model output ceiling: PHILONT_LLM_MAX_TOKENS, else DEFAULT_MAX_OUTPUT_TOKENS.
+ *
+ * The ONE place this env is parsed. The adapter (what max_tokens is sent) and chat-handler's per-call
+ * timeout (how long a generation of that size may take) used to parse it separately with different
+ * defaults (16000 vs 4096) and different upper bounds (65536 vs 32768): with the env unset the timeout
+ * was sized for a quarter of the ceiling actually sent, and a value above 32768 silently fell back to
+ * 4096 in the timeout only.
+ */
+export function configuredMaxOutputTokens(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.PHILONT_LLM_MAX_TOKENS;
+  if (!raw) return DEFAULT_MAX_OUTPUT_TOKENS;
+  const n = parseInt(raw, 10);
+  if (Number.isFinite(n) && n >= MAX_OUTPUT_TOKENS_RANGE[0] && n <= MAX_OUTPUT_TOKENS_RANGE[1]) return n;
+  return DEFAULT_MAX_OUTPUT_TOKENS;
+}
+
 export function bareModelId(model: string): string {
   const m = (model || '').trim().toLowerCase();
   const i = m.lastIndexOf('/');
