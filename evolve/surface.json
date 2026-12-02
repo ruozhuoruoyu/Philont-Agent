@@ -221,6 +221,14 @@
     "package": "agent-memory",
     "protocol": "learn-freeze",
     "note": "learned input-condition -> skill decision rules: how they are stored, matched and injected"
+   },
+   {
+    "id": "plan_execute_loop",
+    "path": "server/src/plan_execute_loop.ts",
+    "package": "server",
+    "protocol": "fresh",
+    "note": "the plan-execute loop: per-unit deliverable bookkeeping, the judge that marks units done or skips them as already covered, and when the task is declared complete",
+    "added": "2026-12-02 from finding c-12022159-b1e0b2 (26/30 failures are false completions passed by the judge-based skip/complete path)"
    }
   ]
  },
