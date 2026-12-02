@@ -242,10 +242,12 @@ not ok 1086 - loop: a done unit is skipped (judge yes only)
   duration_ms: 7.1
   location: '/tmp/x/server/tests/plan_loop_rules.test.ts:2:12693'
   failureType: 'testCodeFailure'
+  error: "Cannot access 'isActionCall' before initialization"
 ok 1087 - fine
 # fail 1"""
         self.assertEqual(loop.failing_tests(out),
-                         ["loop: a done unit is skipped (judge yes only) (server/tests/plan_loop_rules.test.ts)"])
+                         ["loop: a done unit is skipped (judge yes only) (server/tests/plan_loop_rules.test.ts)"
+                          " [Cannot access 'isActionCall' before initialization]"])
         self.assertEqual(loop._headline("failing tests: a\n# duration_ms 1"), "failing tests: a")
         self.assertEqual(loop._headline("error TS2304\nlast"), "last")
 

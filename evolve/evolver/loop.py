@@ -110,7 +110,9 @@ def failing_tests(out: str, cap: int = 8) -> list[str]:
             continue
         loc = next((f.group(1) for l in lines[i + 1:i + 12] if "location:" in l
                     for f in [re.search(r"((?:server|agent-memory)/tests/[^:']+)", l)] if f), "")
-        names.append(m.group(1) + (f" ({loc})" if loc else ""))
+        err = next((e.group(1).strip().strip("'\"") for l in lines[i + 1:i + 30]
+                    for e in [re.match(r"\s*error: (.+)", l)] if e and e.group(1).strip() not in ("|-", "|", ">-")), "")
+        names.append(m.group(1) + (f" ({loc})" if loc else "") + (f" [{err[:160]}]" if err else ""))
     return names[:cap]
 
 

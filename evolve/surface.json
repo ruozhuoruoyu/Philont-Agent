@@ -227,7 +227,7 @@
     "path": "server/src/plan_execute_loop.ts",
     "package": "server",
     "protocol": "fresh",
-    "note": "the plan-execute loop: per-unit deliverable bookkeeping, the judge that marks units done or skips them as already covered, and when the task is declared complete",
+    "note": "the plan-execute loop: per-unit deliverable bookkeeping, the judge that marks units done or skips them as already covered, and when the task is declared complete. Environment fact: on AppWorld every API call goes through the `shell` tool, which classifyCall rates as execute, so isActionCall / okActions are true for reads and writes alike and cannot tell them apart; a read/write distinction must come from the call itself (e.g. the apis.<app>.<method> name in the shell input). Also: helpers such as isActionCall are `const` closures declared later in runPlanExecuteLoop; using one above its declaration type-checks but throws at runtime.",
     "added": "2026-12-02 from finding c-12022159-b1e0b2 (26/30 failures are false completions passed by the judge-based skip/complete path)"
    }
   ]
