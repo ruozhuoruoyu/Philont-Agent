@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -82,8 +83,35 @@ def _run(cmd: list[str], cwd: str, timeout: int) -> tuple[bool, str]:
         p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return False, f"{' '.join(cmd)}: timed out after {timeout}s"
-    tail = "\n".join((p.stdout + "\n" + p.stderr).strip().splitlines()[-25:])
+    out = (p.stdout + "\n" + p.stderr).strip()
+    tail = "\n".join(out.splitlines()[-25:])
+    if p.returncode != 0:
+        # The tail of a node:test run is only the summary; name the failing tests (and their location) so the
+        # rejection tells the proposer which pinned behaviour its patch broke.
+        failed = failing_tests(out)
+        if failed:
+            tail = "failing tests: " + "; ".join(failed) + "\n" + tail
     return p.returncode == 0, tail
+
+
+def _headline(tail: str) -> str:
+    lines = tail.splitlines()
+    if not lines:
+        return ""
+    return lines[0] if lines[0].startswith("failing tests: ") else lines[-1]
+
+
+def failing_tests(out: str, cap: int = 8) -> list[str]:
+    """Names of failed node:test cases (`not ok N - name`) with their file:line, at most `cap`."""
+    names, lines = [], out.splitlines()
+    for i, line in enumerate(lines):
+        m = re.match(r"\s*not ok \d+ - (.*)", line)
+        if not m:
+            continue
+        loc = next((f.group(1) for l in lines[i + 1:i + 12] if "location:" in l
+                    for f in [re.search(r"((?:server|agent-memory)/tests/[^:']+)", l)] if f), "")
+        names.append(m.group(1) + (f" ({loc})" if loc else ""))
+    return names[:cap]
 
 
 def build_gate(cid: str, unit: dict, diff: str, parent_dir: str) -> tuple[bool, str, str]:
@@ -108,7 +136,7 @@ def build_gate(cid: str, unit: dict, diff: str, parent_dir: str) -> tuple[bool, 
             lf.write(f"$ {' '.join(cmd)}  (in {os.path.relpath(cwd, child) or '.'})\n{tail}\n\n")
             if not ok:
                 shutil.rmtree(child, ignore_errors=True)
-                return False, f"`{' '.join(cmd)}` failed: {tail.splitlines()[-1] if tail else ''} (log {log})", ""
+                return False, f"`{' '.join(cmd)}` failed: {_headline(tail)} (log {log})", ""
     return True, "patch applies, type-checks and passes the test suites", child
 
 

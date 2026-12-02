@@ -234,5 +234,21 @@ class BuildGate(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(d, "home", "children", "c-x")))
 
 
+    def test_failing_tests_are_named_from_node_test_output(self):
+        from evolve.evolver import loop
+        out = """# Subtest: loop: a done unit is skipped (judge yes only)
+not ok 1086 - loop: a done unit is skipped (judge yes only)
+  ---
+  duration_ms: 7.1
+  location: '/tmp/x/server/tests/plan_loop_rules.test.ts:2:12693'
+  failureType: 'testCodeFailure'
+ok 1087 - fine
+# fail 1"""
+        self.assertEqual(loop.failing_tests(out),
+                         ["loop: a done unit is skipped (judge yes only) (server/tests/plan_loop_rules.test.ts)"])
+        self.assertEqual(loop._headline("failing tests: a\n# duration_ms 1"), "failing tests: a")
+        self.assertEqual(loop._headline("error TS2304\nlast"), "last")
+
+
 if __name__ == "__main__":
     unittest.main()
