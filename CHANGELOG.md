@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed (2026-12-02 — LLM call timeout sized for the real output ceiling)
+
+- **The per-call LLM timeout now uses the same `PHILONT_LLM_MAX_TOKENS` as the request.** The adapter
+  defaulted to 16000 tokens (cap 65536) while the timeout parsed the env separately with default 4096
+  (cap 32768): with the env unset the timeout (439.6 s) covered a quarter of the ceiling sent, and values
+  above 32768 fell back to 4096 in the timeout only. One parser now (`configuredMaxOutputTokens`,
+  `server/src/providers/base.ts`). Behaviour change: with the env unset the default per-call timeout goes
+  from 439.6 s to the 900 s clamp; calls inside a turn are still bounded by the turn's remaining time, and
+  the endpoint circuit breaker still fails fast on a dead endpoint. Set `PHILONT_LLM_CALL_TIMEOUT_MS` or
+  `PHILONT_LLM_TOKEN_RATE_MS_PER_TOKEN` to tune it.
+
 ### Added (2026-10-10 — onboarding)
 
 - **One-line install for macOS and Linux** (`website/install.sh`, served at

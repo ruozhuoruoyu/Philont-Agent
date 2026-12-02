@@ -135,6 +135,7 @@ const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 import {
   stepDownEffort,
   errorIsFarSideTimeout, createLLMAdapter, ContextTooLargeError, type NativeMessage, type LLMResponse } from './llm-adapter.js';
+import { configuredMaxOutputTokens } from './providers/base.js';
 import { registerMainLLM, renderQuestion, parseQuestionAnswer, callAuxLLM, isAuxLLMConfigured, type AuxLLMRequest } from '@agent/tools';
 import { loadMcpConfig, McpSupervisor, type McpServerStatus } from '@agent/mcp';
 import {
@@ -7734,7 +7735,7 @@ async function maybeCompact(
 //
 // Adaptive formula (based on LLM_MAX_OUTPUT_TOKENS budget size):
 //   timeout = base_overhead + max_tokens × per_token_estimate
-//          = 30s + 4096 × 100ms (assuming worst-case rate of 10 t/s) = 440s
+//          = 30s + 16000 × 100ms (assuming worst-case rate of 10 t/s) = 1630s → clamped to 900s
 //
 // Direct Sonnet 4.6 (~50 t/s) in practice only uses ~80s; giving 440s is redundant but harmless (only an upper bound).
 // Slow relay (10 t/s) uses it fully. env override retained (for precise control when needed).
@@ -7743,13 +7744,10 @@ async function maybeCompact(
 // PHILONT_LLM_TOKEN_RATE_MS_PER_TOKEN: overrides per_token_estimate (default 100ms = 10 t/s)
 // Linked to PHILONT_LLM_MAX_TOKENS in llm-adapter.ts: when the reasoning model budget is set large (16000+),
 // output budget grows → single generation takes longer → timeout must scale accordingly.
-const LLM_MAX_OUTPUT_TOKENS = (() => {
-  const raw = process.env.PHILONT_LLM_MAX_TOKENS;
-  if (!raw) return 4096;
-  const n = parseInt(raw, 10);
-  if (Number.isFinite(n) && n >= 256 && n <= 32768) return n;
-  return 4096;
-})();
+// Same parser and default as the adapter's max_tokens (configuredMaxOutputTokens): the timeout must be
+// sized for the ceiling actually sent. Before 2026-12-02 this parsed the env itself with default 4096 and
+// cap 32768, so with the env unset the timeout covered a quarter of the default 16000 ceiling.
+const LLM_MAX_OUTPUT_TOKENS = configuredMaxOutputTokens();
 const LLM_BASE_OVERHEAD_MS = 30_000; // fixed overhead: network + input processing + time to first token
 const LLM_TIMEOUT_CLAMP_MIN_MS = 60_000;
 // Cap raised to 15min: reasoning model 16000 tokens × ~40ms/token (production deepseek ~27 t/s)
