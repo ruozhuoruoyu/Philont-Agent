@@ -74,3 +74,6 @@ The ideas are re-implemented from these papers' descriptions. No code was copied
 RRSI (arXiv 2609.24972): non-compensatory selection, cost gate, pruning. RSEA (2606.28374): held-out keep-better.
 Meta-Harness (2603.28052): a proposer that reads raw traces and code. ModularRSI (2609.14857): one module per
 patch, cross-task support, reward-blind review. HGM: clade-level selection. GEPA (2507.19457): Pareto archive.
+
+## Experiments
+- `experiments/137-appworld-selfevo/`: exp 137 (philont self-evolution on/off on AppWorld); its arm A is the RSI root baseline.

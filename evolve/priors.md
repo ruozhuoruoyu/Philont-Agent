@@ -44,3 +44,8 @@ docs/design/self_evolution_audit_1201.md.
   the 900 s wall (exp 118). Check `sec` against the limit before blaming the reasoning.
 - Truncation lines name their component: `[aux-llm]` is the auxiliary model, not the main model's
   PHILONT_LLM_MAX_TOKENS (rehearsal 2026-12-01, rejected by the review gate).
+- `[llm] call timeout: 439600ms (formula: ... 4096 tokens ...)` is a CONFIG line printed at the start of every task, not
+  a timeout event. Across 585 root tasks (exp 137 arm A) no main-model call timed out and no main-model output was
+  truncated; every truncation line is `[aux-llm]`. (The 4096 is the timeout code's default when PHILONT_LLM_MAX_TOKENS
+  is unset, while the adapter's default is 16000: a default mismatch, not evidence of cut-off generations. Dry-run
+  proposal c-12020326 was rejected by the review gate on this.)
