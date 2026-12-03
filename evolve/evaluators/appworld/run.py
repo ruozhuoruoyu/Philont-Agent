@@ -142,8 +142,18 @@ try:
                 for d in rw:
                     if d != SOCK_DIR:
                         sandbox.chown_tree(d)
-                argv = sandbox.wrap(cmd, env, rw=rw, ro=[A.philont_dir, HERE], cwd=PHILONT_SERVER)
-                p = subprocess.run(argv, capture_output=True, text=True, timeout=A.timeout + 600)
+                # An agent that never started (sandbox setup failed, node crashed on load) is an infrastructure
+                # fault, not a task failure: retry once, then record it as an error (excluded from scoring and
+                # retried on resume). 12-03: a stage-dir collision made 20 of 267 runs "fail" in ~6 s with 0 steps.
+                for attempt in (1, 2):
+                    argv = sandbox.wrap(cmd, env, rw=rw, ro=[A.philont_dir, HERE], cwd=PHILONT_SERVER)
+                    p = subprocess.run(argv, capture_output=True, text=True, timeout=A.timeout + 600)
+                    if os.path.exists(os.path.join(tdir, "result.json")) or "[env] .env loaded" in p.stdout:
+                        break
+                    if attempt == 1:
+                        privileged("load", task_id=tid, experiment=os.path.basename(A.out))
+                else:
+                    raise RuntimeError("agent did not start: " + (p.stderr or p.stdout)[-240:].replace("\n", " | "))
             else:
                 p = subprocess.run(cmd, env=env, cwd=PHILONT_SERVER, capture_output=True, text=True, timeout=A.timeout + 600)
             try:
