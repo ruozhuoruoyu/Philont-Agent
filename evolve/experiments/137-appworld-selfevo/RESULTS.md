@@ -88,3 +88,22 @@ amazon 题;b 片每道题都被塞进 `spotify-playlist-artist-song-count-extrem
 3. 下一步候选(交 RSI 演化器,按其门评估,不在本实验内改):召回查询应覆盖任务指令(而不是消息前 1200 字符);
    这正是演化面里 `skill_recall_relevance` / `skill_recall_no_fill` 两个开关所管的环节。
 4. 单题个人信息被存成长期 `user.*` 事实,是跨任务污染隐患,应在抽取或准入层拦下。
+
+## B2 (2026-12-03, exploratory, n=1): recall fix does not make learned memory pay off
+
+B2 = arm B rerun on snapshot 1e3c646 + db6ba7b (the aux skill selector now sees the AppWorld instruction).
+Premise held: the selector's offered skill sets per task went from 23 distinct sets (top set on 93 of 417 tasks)
+in B to 64 (top set on 58) in B2.
+
+| comparison on test_challenge (417 tasks) | TGC | SGC | per-task wins:losses | one-sided p |
+|---|---|---|---|---|
+| B2 vs B | 76.7 -> 76.7 (+0.0) | 54.7 -> 54.7 | 47:47 | 0.54 |
+| B2 vs A | 78.2 -> 76.7 (-1.4) | 60.4 -> 54.7 | 39:45 | 0.78 |
+| B vs A (for reference) | 78.2 -> 76.7 (-1.4) | 60.4 -> 54.7 | 38:44 | 0.78 |
+
+False completion: A 18.9%, B 21.3%, B2 20.9%. Pre-registered criterion (TGC >= +3 and paired >= 2:1) fails on
+both readings. The selector now sees the task and offers different skills to different tasks, and the learned
+memory still adds nothing on held-out challenge tasks. A2 is not needed: it would isolate the fix's effect in a
+fresh-memory arm, and with B2 = B the fix has none to isolate where learned memory is present. This is the
+production finding of 12-01 again on a benchmark: the self-learning layer learns content, the score comes from
+mechanisms. It is why the RSI evolver changes mechanisms (code) rather than memory.
