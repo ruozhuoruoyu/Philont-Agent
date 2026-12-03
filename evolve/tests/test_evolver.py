@@ -258,3 +258,68 @@ class Sequential(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SealedDraws(unittest.TestCase):
+    def test_redraw_retires_and_prefers_fresh_scenarios(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ev", os.path.join(os.path.dirname(__file__), "..", "evaluators", "appworld", "evaluate.py"))
+        ev = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ev)
+        split = [f"s{i:02d}_{v}" for i in range(10) for v in (1, 2, 3)]
+        pool = {"sealed": True, "seed": 1, "split_ids": split, "task_ids": [f"s{i:02d}_1" for i in range(4)]}
+        new, fresh = ev.redraw_pool(pool)
+        self.assertEqual(len(new["task_ids"]), 4)
+        self.assertEqual(fresh, 4)  # six scenarios were never used
+        self.assertFalse(set(new["task_ids"]) & set(pool["task_ids"]))
+        self.assertEqual(len({t.split("_")[0] for t in new["task_ids"]}), 4)
+        self.assertEqual(new["version"], 2)
+        self.assertEqual(ev.redraw_pool(pool)[0]["task_ids"], new["task_ids"])  # reproducible
+        third, fresh3 = ev.redraw_pool(new)
+        self.assertEqual(fresh3, 2)  # two fresh scenarios left, two reused
+        self.assertFalse(set(third["task_ids"]) & set(new["retired_ids"]) )
+        with self.assertRaises(SystemExit):
+            ev.redraw_pool(dict(pool, task_ids=split[:28]))
+
+
+class SealedFeedback(unittest.TestCase):
+    def test_proposer_sees_only_the_coarse_sealed_outcome(self):
+        from evolve.evolver import proposer
+        g = {"gate": "sealed", "passed": False, "detail": "fresh: 40 tasks, per-task wins:losses 9:16, LLR -1.71; sequential test: the evidence is against the child"}
+        self.assertEqual(proposer.gate_detail(g), "rejected: the sealed evidence is against it")
+        g2 = dict(g, detail="fresh: 100 tasks, 19:11; mean gain +4.0 pts not above the noise band 6.0")
+        self.assertNotIn("19", proposer.gate_detail(g2))
+        rows = [{"id": "c1", "parent": "root", "status": "rejected:sealed", "candidate": {"kind": "patch", "diff": ""}, "gates": [g]}]
+        text = proposer.render_archive(rows)
+        self.assertNotIn("9:16", text)
+        self.assertNotIn("LLR", text)
+        self.assertEqual(proposer.gate_detail({"gate": "review", "passed": False, "detail": "x 9:16"}), "x 9:16")
+
+
+class ContemporaneousControl(unittest.TestCase):
+    def test_parent_runs_alongside_the_child_and_is_the_comparison(self):
+        from evolve.evolver import loop
+        calls, compares = [], []
+        orig = (loop.evaluate_run, loop.evaluate_compare, loop.save_state)
+        try:
+            loop.evaluate_run = lambda s, name, pool, seeds, ov, d, limit=0, **k: calls.append((name, ov, d, limit)) or {}
+            def cmp(s, parents, child, sequential=False, final=False, band_from=None):
+                compares.append((parents, child, band_from))
+                return {"state": "continue" if len(compares) < 3 else "reject", "accept": False, "reasons": []}
+            loop.evaluate_compare = cmp
+            loop.save_state = lambda s: None
+            s = {"parent": {"id": "root", "overrides": {"P": "1"}}, "base_dir": "/parent"}
+            d = loop.sealed_sequential(s, "c1-sealed", {"P": "2"}, "/child")
+            self.assertEqual(d["control"], "c1-sealed-ctl")
+            self.assertEqual(sorted((n, l) for n, _, _, l in calls),
+                             sorted([("c1-sealed", 20), ("c1-sealed-ctl", 20), ("c1-sealed", 40), ("c1-sealed-ctl", 40),
+                                     ("c1-sealed", 60), ("c1-sealed-ctl", 60)]))
+            self.assertIn(("c1-sealed-ctl", {"P": "1"}, "/parent", 20), calls)
+            self.assertTrue(all(p == ["c1-sealed-ctl"] and b == ["c1-sealed-ctl"] for p, _, b in compares))
+            st = {}
+            self.assertEqual(loop.sealed_budget_check(st), "")
+            for _ in range(loop.SEALED_DECISIONS_PER_DRAW):
+                loop.sealed_budget_spend(st)
+            self.assertEqual(st["sealed_budget"]["used"], loop.SEALED_DECISIONS_PER_DRAW)
+        finally:
+            loop.evaluate_run, loop.evaluate_compare, loop.save_state = orig

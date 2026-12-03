@@ -176,9 +176,10 @@ def code_gate(unit: dict, parent_dir: str) -> tuple[bool, str]:
     return True, f"{unit['env']} read by {unit['source']}"
 
 
-def evaluate_compare(s: dict, parent_names: list[str], child_name: str, sequential: bool = False, final: bool = False) -> dict:
+def evaluate_compare(s: dict, parent_names: list[str], child_name: str, sequential: bool = False, final: bool = False,
+                     band_from: list[str] | None = None) -> dict:
     cmd = [sys.executable, EVALUATE, "compare", "--pool", s["pools"]["sealed"], "--parent", ",".join(parent_names),
-           "--child", child_name, "--band-from", ",".join(parent_names)]
+           "--child", child_name, "--band-from", ",".join(band_from or parent_names)]
     cmd += ["--sequential"] if sequential else []
     cmd += ["--final"] if final else []
     p = subprocess.run(cmd, capture_output=True, text=True, check=True)
@@ -188,16 +189,56 @@ def evaluate_compare(s: dict, parent_names: list[str], child_name: str, sequenti
 SEQ_BATCH = 20  # sealed tasks per sequential batch (× 2 seeds)
 
 
-def sealed_sequential(s: dict, parent_sealed: list[str], child_name: str, overrides: dict[str, str], child_dir: str) -> dict:
+def sealed_sequential(s: dict, child_name: str, overrides: dict[str, str], child_dir: str) -> dict:
     """Run the sealed pool in batches and stop as soon as the sequential test decides (stats.decide_sequential).
-    The controller never learns the pool size from the pool file: the evaluator reports it with each decision."""
+
+    Contemporaneous control (2026-12-03): the parent is re-run on the same tasks, batch by batch, alongside the
+    child, and the child is compared with THAT run, never with a baseline from days earlier: the gateway, the
+    model service and the host drift (a sandbox change forced a rebaseline the same day; a broken /dev/null went
+    unnoticed for ten minutes), and a difference between runs at different times measures the drift too. The
+    noise band is the spread between the control's own two seeds. The controller never learns the pool size from
+    the pool file: the evaluator reports it with each decision."""
+    from concurrent.futures import ThreadPoolExecutor
+    ctl = f"{child_name}-ctl"
     limit = 0
     while True:
         limit += SEQ_BATCH
-        evaluate_run(s, child_name, "sealed", 2, overrides, child_dir, limit=limit)
-        d = evaluate_compare(s, parent_sealed, child_name, sequential=True)
+        with ThreadPoolExecutor(2) as ex:
+            jobs = [ex.submit(evaluate_run, s, child_name, "sealed", 2, overrides, child_dir, limit=limit),
+                    ex.submit(evaluate_run, s, ctl, "sealed", 2, s["parent"]["overrides"], s["base_dir"], limit=limit)]
+            for j in jobs:
+                j.result()
+        d = evaluate_compare(s, [ctl], child_name, sequential=True, band_from=[ctl])
         if d["state"] != "continue":
+            d["control"] = ctl
             return d
+
+
+SEALED_DECISIONS_PER_DRAW = 12
+
+
+def sealed_budget_check(s: dict) -> str:
+    """Each sealed decision tells the evolver something about the sealed tasks (accept/reject and a coarse reason),
+    and a long loop that keeps choosing among candidates by those decisions ends up fitted to the pool. So a draw
+    of the pool serves at most SEALED_DECISIONS_PER_DRAW decisions; then the evaluator redraws it from tasks never
+    used (fresh scenarios first). '' when a decision may run; otherwise why not (the reserve is spent)."""
+    b = s.setdefault("sealed_budget", {"draw": 1, "used": 0, "max": SEALED_DECISIONS_PER_DRAW})
+    if b["used"] < b["max"]:
+        return ""
+    p = subprocess.run([sys.executable, EVALUATE, "redraw", "--pool", s["pools"]["sealed"]], capture_output=True, text=True)
+    if p.returncode != 0:
+        return f"sealed pool spent ({b['used']} decisions on draw {b['draw']}) and cannot be redrawn: {p.stderr.strip()[-300:]}"
+    info = json.loads(p.stdout.strip().splitlines()[-1])
+    b.update(draw=info["version"], used=0)
+    s.setdefault("sealed_draws", []).append({"version": info["version"], "size": info["size"],
+                                             "fresh_scenarios": info.get("fresh_scenarios"), "at": time.strftime("%F %T")})
+    save_state(s)
+    return ""
+
+
+def sealed_budget_spend(s: dict) -> None:
+    s.setdefault("sealed_budget", {"draw": 1, "used": 0, "max": SEALED_DECISIONS_PER_DRAW})["used"] += 1
+    save_state(s)
 
 
 def open_rows(name: str) -> dict[str, dict]:
@@ -276,11 +317,13 @@ def cmd_step(a) -> None:
         sys.path.insert(0, os.path.dirname(EVALUATE))
         import evaluate  # noqa: E402
         evaluate.merge_env(s["base_env"], pov, parent_env)
-        with trybench.TryService(ws, set(evolve_rows), parent_env, try_root, TIMEOUT, surface=surface):
+        with trybench.TryService(ws, set(evolve_rows), parent_env, try_root, TIMEOUT, surface=surface) as svc:
             text = proposer.run_proposer(s["base_dir"], s["base_env"], ws, os.path.dirname(ws), int(surface.get("phase", 1)),
                                          task=proposer.PROPOSER_TASK_OPEN)
+        try_summary = svc.summary()
     else:
         text = proposer.run_proposer(s["base_dir"], s["base_env"], ws, os.path.dirname(ws), int(surface.get("phase", 1)))
+        try_summary = None
     prop = proposer.parse_proposal(text)
     if prop is None:
         print(json.dumps({"result": "no-proposal", "workspace": ws}))
@@ -297,6 +340,10 @@ def cmd_step(a) -> None:
         candidate["diff"] = proposer.candidate_diff(ws, unit_of(surface, candidate).get("path", ""))
         prop["diff"] = candidate["diff"]
     cid = arch.add(candidate, pid, prop.get("hypothesis", ""), prop.get("predicted", ""))
+    if try_summary is not None:
+        # Proposer health, not a gate: did its own try runs flip any task the parent fails? A long run of zeros
+        # says the proposer, not the gates, is what limits the loop.
+        arch.record_gate(cid, "try", try_summary["flipped"] > 0, try_summary["text"])
     if prop.get("kind") == "none":
         # A finding: the dominant failure is not controlled by anything on the surface. Recorded for the owner
         # and shown to later proposers; it is what tells us which unit the surface should gain.
@@ -366,12 +413,19 @@ def cmd_step(a) -> None:
     if not screen_ok:
         print(json.dumps({"result": "rejected", "id": cid, "gate": "screen"}))
         return
+    spent = sealed_budget_check(s)
+    if spent:
+        arch.record_gate(cid, "sealed", False, f"not run: {spent}")
+        print(json.dumps({"result": "stopped", "id": cid, "gate": "sealed", "why": spent}))
+        sys.exit(3)  # run_steps.sh stops on this: the owner adds a sealed source
     if protocol == "learn-freeze":
         # The learn phase already ran in full; the test phase runs whole and is judged once by the same rule.
+        # Not yet contemporaneous: re-running the parent's learn phase per candidate doubles a 4-hour run.
         evaluate_run(s, child_name, "sealed", 2, child_ov, child_dir, protocol, phase="test")
         d = evaluate_compare(s, parent_sealed, child_name, sequential=True, final=True)
     else:
-        d = sealed_sequential(s, parent_sealed, child_name, child_ov, child_dir)
+        d = sealed_sequential(s, child_name, child_ov, child_dir)
+    sealed_budget_spend(s)
     arch.record_gate(cid, "sealed", d["accept"], f"{protocol}: " + "; ".join(d["reasons"]))
     if not d["accept"]:
         print(json.dumps({"result": "rejected", "id": cid, "gate": "sealed", "why": d["reasons"]}))

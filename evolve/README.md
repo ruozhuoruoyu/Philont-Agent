@@ -79,3 +79,15 @@ patch, cross-task support, reward-blind review. HGM: clade-level selection. GEPA
 
 ## Experiments
 - `experiments/137-appworld-selfevo/`: exp 137 (philont self-evolution on/off on AppWorld); its arm A is the RSI root baseline.
+
+## Contemporaneous control and the sealed budget (2026-12-03)
+
+- Each sealed batch runs the parent on the same tasks at the same time (`<cid>-sealed-ctl`); the child is compared
+  with that run and the noise band is the control's own seed spread. Baselines from days earlier are not used for
+  the sealed decision (learn-freeze still is; noted in its reason).
+- A draw of the sealed pool serves `SEALED_DECISIONS_PER_DRAW` (12) decisions; then `evaluate.py redraw` retires
+  its tasks and draws one task per scenario from unused ones, fresh scenarios first. When no draw is possible the
+  step stops with `"result": "stopped"` and `run_steps.sh` ends.
+- The proposer and the review see only the coarse sealed outcome (`proposer.gate_detail`).
+- `./try_tasks.sh surface` runs the surface gate on the working copy; each proposal's try runs are recorded as a
+  non-blocking `try` entry (tasks the parent fails that passed).

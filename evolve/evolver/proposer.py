@@ -125,6 +125,23 @@ def render_evidence(summary: dict, digest: list[dict], timeout: int) -> str:
     return "\n".join(lines) + "\n"
 
 
+def gate_detail(g: dict) -> str:
+    """What the proposer and the review may see of a gate. The sealed gate shows only its coarse outcome: the
+    numbers (tasks run, wins:losses, gain) would tell the evolver about the sealed tasks a little at a time."""
+    d = str(g.get("detail", ""))
+    if g.get("gate") != "sealed":
+        return d
+    if g.get("passed"):
+        return "accepted on the sealed pool"
+    if d.startswith("not run"):
+        return "not run (sealed pool spent)"
+    if "against the child" in d:
+        return "rejected: the sealed evidence is against it"
+    if any(w in d for w in ("regressed group", "over the allowance", "false-completion")):
+        return "rejected: a side check failed on the sealed pool (a regressed task group, cost or false completion)"
+    return "rejected: no gain shown on the sealed pool"
+
+
 def closed_units(rows: list[dict], parent: str) -> dict[str, str]:
     """Units and files already rejected for this parent, with the last rejection reason. A rejected patch closes
     every file it touched (and a module unit its id): re-proposing there needs evidence of a kind that rejection
@@ -135,8 +152,8 @@ def closed_units(rows: list[dict], parent: str) -> dict[str, str]:
         c = r.get("candidate") or {}
         if r.get("parent") != parent or not str(r.get("status", "")).startswith("rejected"):
             continue
-        failed = [g for g in r.get("gates", []) if not g["passed"]]
-        why = failed[-1]["detail"] if failed else r["status"]
+        failed = [g for g in r.get("gates", []) if not g["passed"] and g.get("gate") != "try"]
+        why = gate_detail(failed[-1]) if failed else r["status"]
         keys = ([c["unit"]] if c.get("unit") else []) + changed_files(c.get("diff", ""))
         for k in keys:
             out[k] = why
@@ -163,7 +180,7 @@ def render_archive(rows: list[dict], parent: str = "root") -> str:
         lines.append("")
     lines.append("## All candidates")
     for r in rows:
-        gates = "; ".join(f"{g['gate']}={'pass' if g['passed'] else 'FAIL'} ({g['detail']})" for g in r.get("gates", []))
+        gates = "; ".join(f"{g['gate']}={'pass' if g['passed'] else 'FAIL'} ({gate_detail(g)})" for g in r.get("gates", []))
         c = dict(r.get("candidate") or {})
         if c.get("diff"):
             from evolve.evolver.surface import changed_files

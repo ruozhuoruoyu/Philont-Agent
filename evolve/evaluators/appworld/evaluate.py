@@ -255,6 +255,49 @@ def cmd_compare(a) -> None:
     print(json.dumps({"accept": d.accept, "reasons": d.reasons, "band_pts": band, "pairs": len(pairs)}, ensure_ascii=False))
 
 
+def redraw_pool(pool: dict, size: int | None = None) -> tuple[dict, int]:
+    """A fresh draw of a sealed pool: the current task ids are retired, and the new draw takes one task per
+    scenario (AppWorld ids are <scenario>_<variant>), scenarios never used first, then unused variants of used
+    ones (correlated with what was seen; the count of fresh scenarios is reported). Seeded by the version, so
+    the draw is reproducible. Returns (new pool, fresh scenario count)."""
+    import random
+    size = size or len(pool["task_ids"])
+    retired = list(dict.fromkeys(pool.get("retired_ids", []) + pool["task_ids"]))
+    used_scen = {t.split("_")[0] for t in retired}
+    left = [t for t in pool["split_ids"] if t not in set(retired)]
+    by_scen: dict[str, list[str]] = {}
+    for t in left:
+        by_scen.setdefault(t.split("_")[0], []).append(t)
+    version = int(pool.get("version", 1)) + 1
+    rng = random.Random(f"{pool.get('seed', 1)}-{version}")
+    fresh = sorted(k for k in by_scen if k not in used_scen)
+    reused = sorted(k for k in by_scen if k in used_scen)
+    rng.shuffle(fresh)
+    rng.shuffle(reused)
+    scen = (fresh + reused)[:size]
+    if len(scen) < size:
+        raise SystemExit(f"only {len(scen)} scenarios have an unused task; a draw needs {size}")
+    ids = [rng.choice(sorted(by_scen[k])) for k in scen]
+    rng.shuffle(ids)
+    new = dict(pool, task_ids=ids, retired_ids=retired, version=version)
+    return new, sum(1 for k in scen if k not in used_scen)
+
+
+def cmd_redraw(a) -> None:
+    with open(a.pool) as f:
+        pool = json.load(f)
+    if not pool.get("sealed"):
+        sys.exit("redraw is for the sealed pool")
+    new, fresh = redraw_pool(pool)
+    old = f"{a.pool[:-5] if a.pool.endswith('.json') else a.pool}.v{pool.get('version', 1)}.json"
+    with open(old, "w") as f:
+        json.dump(pool, f)
+    with open(a.pool + ".tmp", "w") as f:
+        json.dump(new, f)
+    os.replace(a.pool + ".tmp", a.pool)
+    print(json.dumps({"version": new["version"], "size": len(new["task_ids"]), "fresh_scenarios": fresh}))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -280,8 +323,10 @@ def main() -> None:
     g = c.add_mutually_exclusive_group(required=True)
     g.add_argument("--band", type=float)
     g.add_argument("--band-from")
+    d = sub.add_parser("redraw", help="retire the sealed pool's tasks and draw new ones (sealed budget spent)")
+    d.add_argument("--pool", required=True)
     a = ap.parse_args()
-    (cmd_run if a.cmd == "run" else cmd_compare)(a)
+    {"run": cmd_run, "compare": cmd_compare, "redraw": cmd_redraw}[a.cmd](a)
 
 
 if __name__ == "__main__":

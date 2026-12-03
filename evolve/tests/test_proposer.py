@@ -232,7 +232,8 @@ class FindingsClosedUnitsAndPatches(unittest.TestCase):
         rows = [{"id": "c1", "parent": "root", "status": "rejected:sealed", "candidate": {"kind": "patch", "diff": d},
                  "gates": [{"gate": "sealed", "passed": False, "detail": "-4 pts"}]}]
         closed = proposer.closed_units(rows, "root")
-        self.assertEqual(closed, {"server/src/a.ts": "-4 pts", "server/src/b.ts": "-4 pts"})
+        self.assertEqual(closed, {"server/src/a.ts": "rejected: no gain shown on the sealed pool",
+                                  "server/src/b.ts": "rejected: no gain shown on the sealed pool"})
         self.assertNotIn("+x", proposer.render_archive(rows, "root"))  # the archive lists files, not the whole diff
 
     def test_review_of_a_patch_shows_the_diff_and_the_earlier_rejection(self):

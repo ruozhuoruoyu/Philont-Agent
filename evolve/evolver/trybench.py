@@ -163,6 +163,16 @@ class TryService:
         except Exception as e:
             return 200, {"passed": False, "reason": f"check failed to run: {str(e)[:300]}"}
 
+    def summary(self) -> dict:
+        """What the proposer's try runs showed: tasks run, how many passed (every evolve-pool task it may try that
+        it would cite is one the parent fails, so a pass is a flip)."""
+        rows = [r for j in self.jobs.values() for r in j.get("results", [])]
+        passed = sorted({r["task_id"] for r in rows if r.get("success")})
+        errors = [j["error"] for j in self.jobs.values() if j.get("error")]
+        text = (f"{len(self.jobs)} try run(s), {len(rows)} task runs, passed {len(passed)}: {passed}"
+                + (f"; errors: {errors}" if errors else "")) if self.jobs else "no try run"
+        return {"runs": len(self.jobs), "task_runs": len(rows), "flipped": len(passed), "text": text}
+
     # --- work ------------------------------------------------------------------------------------------------
     def _run(self, job: str, ids: list[str]) -> None:
         j = self.jobs[job]
