@@ -422,3 +422,13 @@ class ProposerReadback(unittest.TestCase):
             t = proposer.followup_task(ws, ["proposal.json is missing"], "ORIGINAL")
             self.assertIn("- proposal.json is missing", t)
             self.assertIn("ORIGINAL", t)
+
+
+class SandboxStage(unittest.TestCase):
+    def test_each_wrap_gets_its_own_stage_dir(self):
+        from evolve.evolver import sandbox
+        a = sandbox.wrap(["true"], {}, rw=["/x"], ro=[], cwd="/x")[-1]
+        b = sandbox.wrap(["true"], {}, rw=["/x"], ro=[], cwd="/x")[-1]
+        stage = lambda s: [l for l in s.splitlines() if l.startswith("mkdir -p /run/")][0]  # noqa: E731
+        self.assertNotEqual(stage(a), stage(b))
+        self.assertNotIn("$$", a)

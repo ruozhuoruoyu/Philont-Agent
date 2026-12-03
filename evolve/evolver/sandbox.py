@@ -52,7 +52,11 @@ def chown_tree(path: str, uid: int = NOBODY[0], gid: int = NOBODY[1]) -> None:
 def wrap(cmd: list[str], env: dict[str, str], rw: list[str], ro: list[str], cwd: str,
          uid: int = NOBODY[0], gid: int = NOBODY[1], hide: tuple[str, ...] = HIDE) -> list[str]:
     """argv that runs `cmd` inside the sandbox. `rw`/`ro` are directories mounted back at their own path."""
-    stage = "/run/philont-evolve-sbx.$$"
+    # A unique name from here, never the shell's $$: inside the new PID namespace $$ is always 1, so parallel
+    # sandboxes shared one stage dir and each one's cleanup pulled the others' mounts away (12-03: tasks ended
+    # in ~6 s with "special device /run/philont-evolve-sbx.1/N does not exist").
+    import secrets
+    stage = f"/run/philont-evolve-sbx.{os.getpid()}.{secrets.token_hex(6)}"
     lines = ["set -e", f"mkdir -p {stage}"]
     binds = [(p, False) for p in rw] + [(p, True) for p in ro]
     for i, (p, _) in enumerate(binds):
