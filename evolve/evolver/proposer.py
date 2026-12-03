@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import time
 import subprocess
 
 from evolve.evolver import sandbox
@@ -152,7 +153,7 @@ def closed_units(rows: list[dict], parent: str) -> dict[str, str]:
         c = r.get("candidate") or {}
         if r.get("parent") != parent or not str(r.get("status", "")).startswith("rejected"):
             continue
-        failed = [g for g in r.get("gates", []) if not g["passed"] and g.get("gate") not in ("try", "try-self", "verify")]
+        failed = [g for g in r.get("gates", []) if not g["passed"] and g.get("gate") not in ("try", "try-self", "verify", "readback")]
         why = gate_detail(failed[-1]) if failed else r["status"]
         keys = ([c["unit"]] if c.get("unit") else []) + changed_files(c.get("diff", ""))
         for k in keys:
@@ -433,8 +434,8 @@ def run_proposer(philont_dir: str, env_file: str, ws: str, out_dir: str, phase: 
     else:
         argv, cwd, penv = cmd, server, env
     p = subprocess.run(argv, env=penv, cwd=cwd, capture_output=True, text=True, timeout=timeout + 600)
-    with open(os.path.join(out_dir, "stdout.log"), "w") as f:
-        f.write(p.stdout[-40000:] + "\n" + p.stderr[-10000:])
+    with open(os.path.join(out_dir, "stdout.log"), "a") as f:  # follow-up turns append
+        f.write(f"===== turn at {time.strftime('%F %T')}\n" + p.stdout[-40000:] + "\n" + p.stderr[-10000:])
     try:
         os.remove(env_copy)
     except FileNotFoundError:
@@ -465,6 +466,52 @@ def candidate_diff(ws: str, path: str) -> str:
             line = f"+++ b/{path}"
         out.append(line)
     return "\n".join(out) + "\n"
+
+
+FOLLOWUP_MAX = 2
+
+
+def readback_gaps(ws: str, text: str) -> list[str]:
+    """What the workspace shows is missing after a proposer turn, read by the controller, never taken from the
+    proposer's report. 2026-12-03: four turns in a row ended with every deliverable ticked "done" while three
+    wrote no proposal.json and one changed nothing under repo/ (the plan loop settles deliverables off the
+    agent's own output, the very failure being evolved against)."""
+    prop = parse_proposal(text)
+    if prop is None:
+        return ["proposal.json is missing or does not hold one JSON object"]
+    gaps = []
+    if prop.get("kind") == "patch":
+        if os.path.isdir(os.path.join(ws, "repo")):
+            diff = repo_diff(ws)
+            if os.geteuid() == 0:
+                from evolve.evolver import sandbox
+                if sandbox.available():
+                    sandbox.chown_tree(os.path.join(ws, "repo", ".git"))
+            if not diff:
+                gaps.append("repo/ has no change against the parent (git diff HEAD is empty): the patch was never made")
+        for k in ("hypothesis", "support_tasks"):
+            if not prop.get(k):
+                gaps.append(f"proposal.json has no {k!r}")
+    elif prop.get("kind") != "none":
+        gaps.append(f"proposal.json has kind {prop.get('kind')!r}; it must be 'patch' or 'none'")
+    return gaps
+
+
+FOLLOWUP_TASK = """Your previous turn in this workspace ended with a report that the work was done, but the controller
+read the workspace itself and found:
+{gaps}
+Your report is not evidence; the files are. Continue in the same workspace ({ws}): your earlier edits under repo/
+are still there, and so are your notes and memory. Finish what is missing. Check it yourself before you end (cat
+proposal.json; cd repo && git diff --stat HEAD). If you concluded that nothing you may change addresses the
+failure, write the kind "none" proposal instead, which is a valued result.
+
+The original task, for reference:
+
+{task}"""
+
+
+def followup_task(ws: str, gaps: list[str], task: str) -> str:
+    return FOLLOWUP_TASK.format(gaps="\n".join(f"- {g}" for g in gaps), ws=ws, task=task)
 
 
 def parse_proposal(text: str) -> dict | None:

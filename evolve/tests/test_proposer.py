@@ -395,3 +395,30 @@ class ControllerVerification(unittest.TestCase):
         prompt = review.build_prompt({"kind": "patch", "diff": "d", "tried": "all flipped"}, {"path": "f"}, [], verified=text)
         self.assertLess(prompt.index("ground truth"), prompt.index("its claim, unverified"))
         self.assertEqual(trybench.verify_support("/ws", ["ok_1"], {"a_1"}, "e", "/b", 60)["ids"], [])
+
+
+class ProposerReadback(unittest.TestCase):
+    def _ws(self, d):
+        import subprocess
+        parent = os.path.join(d, "parent", "server", "src")
+        os.makedirs(parent)
+        open(os.path.join(parent, "a.ts"), "w").write("export const a = 1;\n")
+        ws = os.path.join(d, "ws")
+        os.makedirs(ws)
+        proposer.write_repo(ws, os.path.join(d, "parent"))
+        return ws
+
+    def test_gaps_come_from_the_workspace_not_the_report(self):
+        with tempfile.TemporaryDirectory() as d:
+            ws = self._ws(d)
+            self.assertEqual(proposer.readback_gaps(ws, ""), ["proposal.json is missing or does not hold one JSON object"])
+            prop = json.dumps({"kind": "patch", "hypothesis": "h", "support_tasks": ["a_1", "b_1"]})
+            gaps = proposer.readback_gaps(ws, prop)
+            self.assertEqual(len(gaps), 1)
+            self.assertIn("no change against the parent", gaps[0])
+            open(os.path.join(ws, "repo", "server", "src", "a.ts"), "w").write("export const a = 2;\n")
+            self.assertEqual(proposer.readback_gaps(ws, prop), [])
+            self.assertEqual(proposer.readback_gaps(ws, json.dumps({"kind": "none", "hypothesis": "h"})), [])
+            t = proposer.followup_task(ws, ["proposal.json is missing"], "ORIGINAL")
+            self.assertIn("- proposal.json is missing", t)
+            self.assertIn("ORIGINAL", t)

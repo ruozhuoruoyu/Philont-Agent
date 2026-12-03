@@ -317,17 +317,30 @@ def cmd_step(a) -> None:
         sys.path.insert(0, os.path.dirname(EVALUATE))
         import evaluate  # noqa: E402
         evaluate.merge_env(s["base_env"], pov, parent_env)
+        followups = []
         with trybench.TryService(ws, set(evolve_rows), parent_env, try_root, TIMEOUT, surface=surface) as svc:
+            task = proposer.open_task()
             text = proposer.run_proposer(s["base_dir"], s["base_env"], ws, os.path.dirname(ws), int(surface.get("phase", 1)),
-                                         task=proposer.open_task(), timeout=proposer.PROPOSER_TURN_SEC_OPEN)
+                                         task=task, timeout=proposer.PROPOSER_TURN_SEC_OPEN)
+            # Read the workspace back and send the gap into one more turn (at most FOLLOWUP_MAX): the proposer's
+            # own report of what it did is not trusted.
+            for _ in range(proposer.FOLLOWUP_MAX):
+                gaps = proposer.readback_gaps(ws, text)
+                if not gaps:
+                    break
+                followups.append(gaps)
+                text = proposer.run_proposer(s["base_dir"], s["base_env"], ws, os.path.dirname(ws), int(surface.get("phase", 1)),
+                                             task=proposer.followup_task(ws, gaps, task), timeout=proposer.PROPOSER_TURN_SEC_OPEN)
         try_summary = svc.summary()
+        try_summary["followups"] = followups
     else:
         text = proposer.run_proposer(s["base_dir"], s["base_env"], ws, os.path.dirname(ws), int(surface.get("phase", 1)))
         try_summary = None
     prop = proposer.parse_proposal(text)
     if prop is None:
         shutil.rmtree(os.path.join(ws, "repo"), ignore_errors=True)
-        print(json.dumps({"result": "no-proposal", "workspace": ws}))
+        print(json.dumps({"result": "no-proposal", "workspace": ws,
+                          "followups": len(try_summary.get("followups", [])) if try_summary else 0}))
         return
     candidate = {k: prop[k] for k in ("kind", "unit", "value") if k in prop}
     if candidate.get("kind") == "patch":
@@ -345,6 +358,9 @@ def cmd_step(a) -> None:
         # Proposer health, not a gate: did its own try runs flip any task the parent fails? A long run of zeros
         # says the proposer, not the gates, is what limits the loop.
         arch.record_gate(cid, "try-self", try_summary["flipped"] > 0, try_summary["text"])
+        if try_summary.get("followups"):
+            arch.record_gate(cid, "readback", True, f"{len(try_summary['followups'])} follow-up turn(s) after the workspace "
+                             f"showed: {try_summary['followups']}")
     drop_repo = lambda: shutil.rmtree(os.path.join(ws, "repo"), ignore_errors=True)  # noqa: E731
     if prop.get("kind") == "none":
         # A finding: the dominant failure is not controlled by anything on the surface. Recorded for the owner
