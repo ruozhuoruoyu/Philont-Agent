@@ -152,7 +152,7 @@ def closed_units(rows: list[dict], parent: str) -> dict[str, str]:
         c = r.get("candidate") or {}
         if r.get("parent") != parent or not str(r.get("status", "")).startswith("rejected"):
             continue
-        failed = [g for g in r.get("gates", []) if not g["passed"] and g.get("gate") != "try"]
+        failed = [g for g in r.get("gates", []) if not g["passed"] and g.get("gate") not in ("try", "try-self", "verify")]
         why = gate_detail(failed[-1]) if failed else r["status"]
         keys = ([c["unit"]] if c.get("unit") else []) + changed_files(c.get("diff", ""))
         for k in keys:

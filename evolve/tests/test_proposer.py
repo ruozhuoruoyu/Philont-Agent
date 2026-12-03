@@ -371,3 +371,27 @@ class OpenWorkspaceUsability(unittest.TestCase):
         t = proposer.open_task()
         self.assertNotIn("{{", t)
         self.assertIn(f"{proposer.PROPOSER_TOOL_ROUNDS_OPEN} tool calls", t)
+
+
+class ControllerVerification(unittest.TestCase):
+    def test_verify_runs_only_cited_failed_tasks_and_review_sees_it(self):
+        from evolve.evolver import trybench, review
+        seen = {}
+        orig = trybench.run_ids
+        try:
+            def fake(ws, ids, env, base, timeout):
+                seen["ids"] = ids
+                return {"results": [{"task_id": ids[0], "success": True, "key_log_lines": ["[plan-loop] settle readback"]},
+                                    {"task_id": ids[1], "success": False, "failed_requirements": ["x not updated"]}]}
+            trybench.run_ids = fake
+            v = trybench.verify_support("/ws", ["a_1", "ok_1", "b_1", "c_1", "d_1"], {"a_1", "b_1", "c_1", "d_1"}, "e", "/b", 60)
+        finally:
+            trybench.run_ids = orig
+        self.assertEqual(seen["ids"], ["a_1", "b_1", "c_1"])  # passing task dropped, at most VERIFY_MAX
+        self.assertEqual(v["flipped"], 1)
+        text = trybench.render_verify(v)
+        self.assertIn("a_1: PASS", text)
+        self.assertIn("x not updated", text)
+        prompt = review.build_prompt({"kind": "patch", "diff": "d", "tried": "all flipped"}, {"path": "f"}, [], verified=text)
+        self.assertLess(prompt.index("ground truth"), prompt.index("its claim, unverified"))
+        self.assertEqual(trybench.verify_support("/ws", ["ok_1"], {"a_1"}, "e", "/b", 60)["ids"], [])

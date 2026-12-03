@@ -32,14 +32,18 @@ MAX_DIFF_CHARS = 12000
 MAX_PATCH_CHARS = 24000
 
 
-def build_prompt(proposal: dict, unit: dict, cited: list[dict], prior_rejection: str = "") -> str:
+def build_prompt(proposal: dict, unit: dict, cited: list[dict], prior_rejection: str = "", verified: str = "") -> str:
     if proposal.get("kind") == "patch":
         diff = proposal.get("diff", "")
         change = ["## Proposed change: a patch to the agent's source", f"files: {unit.get('path')}",
                   f"evaluation protocol declared: {unit.get('protocol', 'fresh')}",
                   "```diff", diff[:MAX_PATCH_CHARS] + ("\n... (diff truncated)" if len(diff) > MAX_PATCH_CHARS else ""), "```"]
+        if verified:
+            change += ["", "## The controller ran this patch on the cited failed tasks (ground truth)", verified,
+                       "Weigh this over every claim of the proposer. If the patched code never shows up in these runs' "
+                       "key log lines, the patch does not act on the failures it cites: the verdict is unsupported."]
         if proposal.get("tried"):
-            change += ["", "## What the proposer's own try runs on evolve-pool tasks showed (its claim, unverified)", proposal["tried"]]
+            change += ["", "## What the proposer says its own try runs showed (its claim, unverified)", proposal["tried"]]
         if proposal.get("test_changes"):
             change += ["", "## The patch edits existing tests. The proposer's justification:", proposal["test_changes"],
                        "Rule on it: if an edited test protected correctness or safety (e.g. it prevents duplicate writes, "
@@ -129,9 +133,10 @@ def call_model(env_file: str, system: str, user: str, max_tokens: int = 1500, ti
     return "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
 
 
-def review(proposal: dict, unit: dict, digest: list[dict], env_file: str, ask=call_model, prior_rejection: str = "") -> dict:
+def review(proposal: dict, unit: dict, digest: list[dict], env_file: str, ask=call_model, prior_rejection: str = "",
+           verified: str = "") -> dict:
     cited_ids = list(dict.fromkeys(proposal.get("support_tasks") or []))
     cited = [d for d in digest if d["task_id"] in cited_ids]
     if len(cited) < 2:
         return {"verdict": "unsupported", "tasks_supporting": 0, "reason": "fewer than two cited tasks are in the digest"}
-    return parse_verdict(ask(env_file, REVIEW_SYSTEM, build_prompt(proposal, unit, cited, prior_rejection)))
+    return parse_verdict(ask(env_file, REVIEW_SYSTEM, build_prompt(proposal, unit, cited, prior_rejection, verified)))

@@ -326,6 +326,7 @@ def cmd_step(a) -> None:
         try_summary = None
     prop = proposer.parse_proposal(text)
     if prop is None:
+        shutil.rmtree(os.path.join(ws, "repo"), ignore_errors=True)
         print(json.dumps({"result": "no-proposal", "workspace": ws}))
         return
     candidate = {k: prop[k] for k in ("kind", "unit", "value") if k in prop}
@@ -334,7 +335,7 @@ def cmd_step(a) -> None:
         candidate.update({"diff": proposer.repo_diff(ws), "protocol": prop.get("protocol", "fresh"),
                           "test_changes": prop.get("test_changes", "")})
         prop["diff"] = candidate["diff"]
-        shutil.rmtree(os.path.join(ws, "repo"), ignore_errors=True)  # the diff is kept; the 0.5 GB copy is not
+        # ws/repo (0.5 GB) stays until the controller's verification run has used it; dropped right after.
     elif candidate.get("kind") == "diff":
         # The diff is computed from the files, never taken from the proposer's JSON.
         candidate["diff"] = proposer.candidate_diff(ws, unit_of(surface, candidate).get("path", ""))
@@ -343,33 +344,47 @@ def cmd_step(a) -> None:
     if try_summary is not None:
         # Proposer health, not a gate: did its own try runs flip any task the parent fails? A long run of zeros
         # says the proposer, not the gates, is what limits the loop.
-        arch.record_gate(cid, "try", try_summary["flipped"] > 0, try_summary["text"])
+        arch.record_gate(cid, "try-self", try_summary["flipped"] > 0, try_summary["text"])
+    drop_repo = lambda: shutil.rmtree(os.path.join(ws, "repo"), ignore_errors=True)  # noqa: E731
     if prop.get("kind") == "none":
         # A finding: the dominant failure is not controlled by anything on the surface. Recorded for the owner
         # and shown to later proposers; it is what tells us which unit the surface should gain.
         arch.set_status(cid, "finding", needs=prop.get("needs", ""), support_tasks=prop.get("support_tasks", []))
+        drop_repo()
         print(json.dumps({"result": "finding", "id": cid, "why": prop.get("hypothesis", ""), "needs": prop.get("needs", "")}))
         return
     if candidate.get("kind") in ("diff", "patch") and not candidate["diff"]:
         arch.record_gate(cid, "surface", False, "a patch candidate with no edit in its working copy")
+        drop_repo()
         print(json.dumps({"result": "rejected", "id": cid, "gate": "surface", "why": "no edit"}))
         return
 
     v = check_candidate(candidate, surface)
     arch.record_gate(cid, "surface", v.ok, v.reason)
     if not v.ok:
+        drop_repo()
         print(json.dumps({"result": "rejected", "id": cid, "gate": "surface", "why": v.reason}))
         return
     ok, why = proposer.support_check(prop, failed)
     arch.record_gate(cid, "support", ok, why)
     if not ok:
+        drop_repo()
         print(json.dumps({"result": "rejected", "id": cid, "gate": "support", "why": why}))
         return
+    verified = ""
+    if candidate.get("kind") == "patch" and os.path.isdir(os.path.join(ws, "repo")):
+        # The controller runs the patch on the cited failed tasks itself; the review weighs that, not the
+        # proposer's account of its own try runs (12-03: it reported runs it never made). Non-blocking here.
+        vr = trybench.verify_support(ws, prop.get("support_tasks") or [], failed, parent_env,
+                                     os.path.join(try_root, "verify"), TIMEOUT)
+        arch.record_gate(cid, "verify", vr["flipped"] > 0, vr["text"])
+        verified = trybench.render_verify(vr)
+    drop_repo()
     unit = unit_of(surface, candidate)
     closed = proposer.closed_units([r for r in arch.all() if r["id"] != cid], pid)
     keys = unit.get("files") or [unit["id"], unit.get("path", "")]
     prior = "\n".join(dict.fromkeys(f"- {k}: {closed[k]}" for k in keys if k in closed))
-    rv = review.review(prop, unit, proposer.failure_digest(evolve_dir, max_tasks=10**6), s["base_env"], prior_rejection=prior)
+    rv = review.review(prop, unit, proposer.failure_digest(evolve_dir, max_tasks=10**6), s["base_env"], prior_rejection=prior, verified=verified)
     arch.record_gate(cid, "review", rv["verdict"] == "supported", f"{rv['verdict']} ({rv['tasks_supporting']} tasks): {rv.get('reason', '')}")
     if rv["verdict"] != "supported":
         print(json.dumps({"result": "rejected", "id": cid, "gate": "review", "why": rv.get("reason", "")}))

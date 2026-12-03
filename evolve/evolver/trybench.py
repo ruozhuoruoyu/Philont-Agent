@@ -176,51 +176,85 @@ class TryService:
     # --- work ------------------------------------------------------------------------------------------------
     def _run(self, job: str, ids: list[str]) -> None:
         j = self.jobs[job]
-        base = os.path.join(self.out_root, job)
         try:
-            diff = proposer.repo_diff(self.ws)
-            if sandbox.available():  # repo_diff ran git as root; hand the index back to the proposer
-                sandbox.chown_tree(os.path.join(self.ws, "repo", ".git"))
-            child = os.path.join(base, "repo")
-            os.makedirs(base, exist_ok=True)
-            subprocess.run(["cp", "-a", os.path.join(self.ws, "repo"), child], check=True)
-            from evolve.evolver.surface import changed_files
-            for pkg in packages_of(changed_files(diff)):
-                if pkg == "server":
-                    continue
-                ok, tail = _build(child, pkg)
-                if not ok:
-                    j.update(state="done", error=f"`npm run build` failed in {pkg}: {tail[-600:]}")
-                    return
-            procs = []
-            for tid in ids:
-                sdir = os.path.join(base, "runs", tid)
-                os.makedirs(sdir, exist_ok=True)
-                with open(os.path.join(sdir, "ids.json"), "w") as f:
-                    json.dump([tid], f)
-                procs.append(subprocess.Popen([sys.executable, RUN_PY, "--ids-file", os.path.join(sdir, "ids.json"), "--out", sdir,
-                                               "--philont-dir", child, "--env-file", self.env_file, "--timeout", str(self.timeout)],
-                                              stdout=open(os.path.join(sdir, "runner.log"), "a"), stderr=subprocess.STDOUT))
-            for p in procs:
-                p.wait()
-            results = []
-            for tid in ids:
-                sdir = os.path.join(base, "runs", tid)
-                row = {}
-                if os.path.exists(os.path.join(sdir, "rows.jsonl")):
-                    with open(os.path.join(sdir, "rows.jsonl")) as f:
-                        lines = [json.loads(l) for l in f if l.strip()]
-                    row = lines[-1] if lines else {}
-                log = os.path.join(sdir, "tasks", tid, "stdout.log")
-                results.append({"task_id": tid, "success": row.get("success"), "completed": row.get("completed"),
-                                "sec": row.get("sec"), "error": row.get("error"),
-                                "failed_requirements": row.get("fail_requirements", []),
-                                "key_log_lines": proposer._key_lines(log)[-40:] if os.path.exists(log) else []})
-            j.update(state="done", results=results)
+            j.update(state="done", **run_ids(self.ws, ids, self.env_file, os.path.join(self.out_root, job), self.timeout))
         except Exception as e:  # report, never crash the controller
             j.update(state="done", error=str(e)[:500])
-        finally:
-            shutil.rmtree(os.path.join(base, "repo"), ignore_errors=True)
+
+
+def run_ids(ws: str, ids: list[str], env_file: str, base: str, timeout: int) -> dict:
+    """Run evolve-pool tasks on a copy of ws/repo as it is now: {"results": [...]} or {"error": ...}. Used by the
+    proposer's try runs and by the controller's own verification of a proposal (verify_support)."""
+    try:
+        diff = proposer.repo_diff(ws)
+        if sandbox.available():  # repo_diff ran git as root; hand the index back to the proposer
+            sandbox.chown_tree(os.path.join(ws, "repo", ".git"))
+        child = os.path.join(base, "repo")
+        os.makedirs(base, exist_ok=True)
+        subprocess.run(["cp", "-a", os.path.join(ws, "repo"), child], check=True)
+        from evolve.evolver.surface import changed_files
+        for pkg in packages_of(changed_files(diff)):
+            if pkg == "server":
+                continue
+            ok, tail = _build(child, pkg)
+            if not ok:
+                return {"error": f"`npm run build` failed in {pkg}: {tail[-600:]}"}
+        procs = []
+        for tid in ids:
+            sdir = os.path.join(base, "runs", tid)
+            os.makedirs(sdir, exist_ok=True)
+            with open(os.path.join(sdir, "ids.json"), "w") as f:
+                json.dump([tid], f)
+            procs.append(subprocess.Popen([sys.executable, RUN_PY, "--ids-file", os.path.join(sdir, "ids.json"), "--out", sdir,
+                                           "--philont-dir", child, "--env-file", env_file, "--timeout", str(timeout)],
+                                          stdout=open(os.path.join(sdir, "runner.log"), "a"), stderr=subprocess.STDOUT))
+        for p in procs:
+            p.wait()
+        results = []
+        for tid in ids:
+            sdir = os.path.join(base, "runs", tid)
+            row = {}
+            if os.path.exists(os.path.join(sdir, "rows.jsonl")):
+                with open(os.path.join(sdir, "rows.jsonl")) as f:
+                    lines = [json.loads(l) for l in f if l.strip()]
+                row = lines[-1] if lines else {}
+            log = os.path.join(sdir, "tasks", tid, "stdout.log")
+            results.append({"task_id": tid, "success": row.get("success"), "completed": row.get("completed"),
+                            "sec": row.get("sec"), "error": row.get("error"),
+                            "failed_requirements": row.get("fail_requirements", []),
+                            "key_log_lines": proposer._key_lines(log)[-40:] if os.path.exists(log) else []})
+        return {"results": results}
+    finally:
+        shutil.rmtree(os.path.join(base, "repo"), ignore_errors=True)
+
+
+VERIFY_MAX = 3
+
+
+def verify_support(ws: str, support: list[str], failed: set[str], env_file: str, base: str, timeout: int) -> dict:
+    """The controller's own run of the patch on the support tasks it cites (up to VERIFY_MAX failed evolve-pool
+    tasks). 2026-12-03: a proposer reported its try runs and test_all as done when it had run neither; what the
+    review weighs is this run, and the proposer's "tried" is shown only as its claim."""
+    ids = [t for t in dict.fromkeys(support) if t in failed][:VERIFY_MAX]
+    if not ids:
+        return {"ids": [], "flipped": 0, "text": "no cited task is a failed evolve-pool task", "results": []}
+    out = run_ids(ws, ids, env_file, base, timeout)
+    if out.get("error"):
+        return {"ids": ids, "flipped": 0, "text": f"could not run: {out['error'][:300]}", "results": [], "error": out["error"]}
+    res = out["results"]
+    flipped = [r["task_id"] for r in res if r.get("success")]
+    return {"ids": ids, "flipped": len(flipped), "results": res,
+            "text": f"ran {len(ids)} cited failed task(s) {ids} on the patch: {len(flipped)} passed {flipped}"}
+
+
+def render_verify(v: dict, max_lines: int = 25) -> str:
+    """The controller's verification as review input: per task, pass/fail, failed checks, key log lines."""
+    out = [v["text"]]
+    for r in v.get("results", []):
+        out.append(f"### {r['task_id']}: {'PASS' if r.get('success') else 'FAIL'} (completed={r.get('completed')}, {r.get('sec')}s)")
+        out += [f"- failed check: {x}" for x in r.get("failed_requirements", [])[:6]]
+        out += (r.get("key_log_lines") or [])[-max_lines:] or ["(no key log lines)"]
+    return "\n".join(out)
 
 
 def _build(child: str, pkg: str) -> tuple[bool, str]:
