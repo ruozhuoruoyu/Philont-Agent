@@ -67,3 +67,16 @@ class Versioning(unittest.TestCase):
         old = [dict(h("no-proposal"), evolver="a")] * 5
         self.assertEqual([x["rule"] for x in sv.assess(old)], ["no_output"])
         self.assertEqual(sv.assess(old + [dict(h("no-proposal"), evolver="b")]), [])
+
+
+class Harm(unittest.TestCase):
+    def test_two_measured_losses_on_one_file_block_it(self):
+        hist = [h("rejected", "sealed", [PEL], True, True), h("rejected", "code", [PEL]), h("no-proposal"),
+                h("rejected", "screen", [PEL, TEST], True, True)]
+        f = [x for x in sv.assess(hist) if x["rule"] == "harmful_direction"]
+        self.assertEqual(f[0]["files"], [PEL])
+
+    def test_one_loss_or_different_files_do_not(self):
+        self.assertFalse([x for x in sv.assess([h("rejected", "screen", [PEL], True, True)]) if x["rule"] == "harmful_direction"])
+        hist = [h("rejected", "sealed", ["server/src/a.ts"], True, True), h("rejected", "screen", [PEL], True, True)]
+        self.assertFalse([x for x in sv.assess(hist) if x["rule"] == "harmful_direction"])

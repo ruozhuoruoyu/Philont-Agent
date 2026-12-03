@@ -432,3 +432,34 @@ class SandboxStage(unittest.TestCase):
         stage = lambda s: [l for l in s.splitlines() if l.startswith("mkdir -p /run/")][0]  # noqa: E731
         self.assertNotEqual(stage(a), stage(b))
         self.assertNotIn("$$", a)
+
+
+class GatewayRetry(unittest.TestCase):
+    def test_transient_turn_errors_are_retried_then_raise(self):
+        calls, slept = [], []
+        with tempfile.TemporaryDirectory() as out:
+            def once(*a):
+                calls.append(1)
+                err = "Error: stream ended without producing a Message with role=assistant" if len(calls) < 3 else None
+                json.dump({"outcomeType": "error" if err else "response", "error": err}, open(os.path.join(out, "result.json"), "w"))
+                return "TEXT"
+            orig = proposer._run_proposer_once
+            try:
+                proposer._run_proposer_once = once
+                self.assertEqual(proposer.run_proposer("p", "e", "ws", out, 3, sleep=slept.append), "TEXT")
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(slept, list(proposer.GATEWAY_BACKOFF_SEC[:2]))
+                calls.clear()
+                proposer._run_proposer_once = lambda *a: (calls.append(1), json.dump(
+                    {"outcomeType": "error", "error": "stream ended without producing"}, open(os.path.join(out, "result.json"), "w")))[0] and ""
+                with self.assertRaises(proposer.GatewayDown):
+                    proposer.run_proposer("p", "e", "ws", out, 3, sleep=lambda s: None)
+                self.assertEqual(len(calls), len(proposer.GATEWAY_BACKOFF_SEC) + 1)
+            finally:
+                proposer._run_proposer_once = orig
+
+    def test_a_non_transient_error_is_not_retried(self):
+        with tempfile.TemporaryDirectory() as out:
+            json.dump({"outcomeType": "error", "error": "TypeError: x is undefined"}, open(os.path.join(out, "result.json"), "w"))
+            self.assertIn("TypeError", proposer.turn_error(out))
+            self.assertIsNone(proposer.TRANSIENT_ERROR.search("TypeError: x is undefined"))

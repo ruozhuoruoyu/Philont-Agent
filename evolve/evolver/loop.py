@@ -94,10 +94,20 @@ def _run(cmd: list[str], cwd: str, timeout: int, jail: str | None = None) -> tup
         if jail and sandbox.available():
             home = os.path.join(jail, ".build-home")
             os.makedirs(home, exist_ok=True)
-            env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": home, "npm_config_cache": os.path.join(home, ".npm")}
-            p = subprocess.run(sandbox.wrap(cmd, env, rw=[jail], ro=[], cwd=cwd), capture_output=True, text=True, timeout=timeout)
+            env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": home,
+                   "npm_config_cache": os.path.join(home, ".npm"), "npm_config_update_notifier": "false"}
+            run = lambda: subprocess.run(sandbox.wrap(cmd, env, rw=[jail], ro=[], cwd=cwd),  # noqa: E731
+                                         capture_output=True, text=True, timeout=timeout)
         else:
-            p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+            run = lambda: subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout,  # noqa: E731
+                                         env={**os.environ, "npm_config_update_notifier": "false"})
+        p = run()
+        if p.returncode != 0 and not _meaningful(p.stdout + p.stderr):
+            # 12-04: tsc "failed" twice with nothing but npm's update notice as output, and the repair rounds went
+            # to the proposer with no error to fix. A failure with no diagnostic is retried once as a fault.
+            p = run()
+            if p.returncode != 0 and not _meaningful(p.stdout + p.stderr):
+                return False, f"{' '.join(cmd)}: exited {p.returncode} with no diagnostic output, twice (infrastructure?)"
     except subprocess.TimeoutExpired:
         return False, f"{' '.join(cmd)}: timed out after {timeout}s"
     out = (p.stdout + "\n" + p.stderr).strip()
@@ -109,6 +119,10 @@ def _run(cmd: list[str], cwd: str, timeout: int, jail: str | None = None) -> tup
         if failed:
             tail = "failing tests: " + "; ".join(failed) + "\n" + tail
     return p.returncode == 0, tail
+
+
+def _meaningful(out: str) -> bool:
+    return any(l.strip() and not l.startswith("npm notice") for l in out.splitlines())
 
 
 def _headline(tail: str) -> str:
@@ -157,7 +171,8 @@ def build_gate(cid: str, unit: dict, diff: str, parent_dir: str) -> tuple[bool, 
               (["npm", "test"], os.path.join(child, "server"), 2400, True)]
     if sandbox.available():
         sandbox.chown_tree(child)
-    with open(log, "w") as lf:
+    with open(log, "a") as lf:  # every build attempt of a candidate (repair rounds) stays in the log
+        lf.write(f"===== build at {time.strftime('%F %T')}\n")
         for cmd, cwd, t, jailed in steps:
             ok, tail = _run(cmd, cwd, t, jail=child if jailed else None)
             lf.write(f"$ {' '.join(cmd)}  (in {os.path.relpath(cwd, child) or '.'})\n{tail}\n\n")
@@ -607,7 +622,13 @@ def supervised_step(a) -> None:
     started = time.time()
     buf = io.StringIO()
     with contextlib.redirect_stdout(_Tee(sys.stdout, buf)):
-        cmd_step(a)
+        try:
+            cmd_step(a)
+        except proposer.GatewayDown as e:
+            print(json.dumps({"result": "stopped", "by": "controller", "rule": "gateway", "why": str(e)}))
+            with open(os.path.join(HOME, "SUPERVISOR_ALERT"), "w") as f:
+                f.write(json.dumps({"rule": "gateway", "why": str(e)}) + "\n")
+            return
     lines = [l for l in buf.getvalue().splitlines() if l.strip().startswith("{")]
     try:
         result = json.loads(lines[-1]) if lines else {"result": "unknown"}

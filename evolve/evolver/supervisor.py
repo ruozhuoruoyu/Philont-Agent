@@ -29,6 +29,7 @@ RED_BUILD_STOP = 3
 STUCK_PATCHES = 3
 BLOCK_STEPS = 3
 IDLE_STOP = 6
+HARMFUL_PATCHES = 2
 
 
 def evolver_rev() -> str:
@@ -110,6 +111,28 @@ def assess(hist: list[dict], host_problem: str = "") -> list[dict]:
                         "why": f"the last {STUCK_PATCHES} patches all changed {src} and none flipped a cited task in "
                                "the controller's own runs (or reached the screen): the diagnosis that the failures "
                                f"start there is not borne out; blocked for {BLOCK_STEPS} steps"})
+    # Measured harm: candidates that got through review and lost at the screen or the sealed pool, in a row, on
+    # the same source file (12-04: two judge-skip patches, 9:11 sealed and 1:5 screen; the stuck rule did not
+    # fire because each had flipped one task in verification).
+    lost = []
+    for h in reversed(hist):
+        if h["result"] == "rejected" and h["gate"] in ("screen", "sealed") and h["files"]:
+            lost.append(h)
+            if len(lost) == HARMFUL_PATCHES:
+                break
+        elif h is not hist[-1] and (h["result"] == "no-proposal" or (h["result"] == "rejected" and h["gate"] not in
+                                                                         ("screen", "sealed"))):
+            continue  # never measured: says nothing about harm, does not break the run of losses
+        else:
+            break
+    if len(lost) == HARMFUL_PATCHES and lost[0] is hist[-1]:
+        common = set(lost[0]["files"]).intersection(*(set(x["files"]) for x in lost[1:]))
+        src = sorted(f for f in common if "/tests/" not in f and not f.endswith(".test.ts"))
+        if src:
+            out.append({"rule": "harmful_direction", "action": "block", "files": src,
+                        "why": f"the last {HARMFUL_PATCHES} candidates that were measured on {src} lost to the parent "
+                               f"(screen or sealed): changing it this way costs more tasks than it fixes; blocked for "
+                               f"{BLOCK_STEPS} steps"})
     idle = _tail_run(hist, lambda h: not h.get("reached_screen") and h["result"] not in ("accepted-pending-owner",))
     if idle >= IDLE_STOP:
         out.append({"rule": "idle", "action": "stop",

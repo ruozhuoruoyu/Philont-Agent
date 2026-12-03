@@ -408,8 +408,48 @@ PROPOSER_TURN_SEC_OPEN = 7200
 PROPOSER_TOOL_ROUNDS_OPEN = 150
 
 
+TRANSIENT_ERROR = re.compile(r"stream ended without producing|overloaded|\b5\d\d\b|\b429\b|ECONNRESET|ECONNREFUSED|ETIMEDOUT|"
+                             r"socket hang up|fetch failed|timed? ?out", re.I)
+GATEWAY_BACKOFF_SEC = (120, 300, 600, 1200, 1800)  # ~67 min in all before the step gives up
+
+
+class GatewayDown(RuntimeError):
+    pass
+
+
+def turn_error(out_dir: str) -> str:
+    """The model-side error that ended the last turn ('' when it ended normally), from headless's result.json."""
+    try:
+        with open(os.path.join(out_dir, "result.json")) as f:
+            r = json.load(f)
+    except (OSError, ValueError):
+        return ""
+    return str(r.get("error") or "") if r.get("outcomeType") == "error" else ""
+
+
 def run_proposer(philont_dir: str, env_file: str, ws: str, out_dir: str, phase: int, timeout: int = PROPOSER_TURN_SEC,
-                 task: str | None = None) -> str:
+                 task: str | None = None, sleep=time.sleep) -> str:
+    """One proposer turn; a turn killed by the model gateway (12-04: 'stream ended without producing a Message'
+    took three steps in a row overnight) is retried with backoff, and GatewayDown is raised when it stays down."""
+    for wait in (*GATEWAY_BACKOFF_SEC, None):
+        try:
+            os.remove(os.path.join(out_dir, "result.json"))
+        except FileNotFoundError:
+            pass
+        text = _run_proposer_once(philont_dir, env_file, ws, out_dir, phase, timeout, task)
+        err = turn_error(out_dir)
+        if not err or not TRANSIENT_ERROR.search(err):
+            return text
+        if wait is None:
+            raise GatewayDown(f"model gateway failing for {sum(GATEWAY_BACKOFF_SEC) // 60} min: {err[:200]}")
+        with open(os.path.join(out_dir, "stdout.log"), "a") as f:
+            f.write(f"===== gateway error, retrying the turn in {wait}s: {err[:200]}\n")
+        sleep(wait)
+    return text
+
+
+def _run_proposer_once(philont_dir: str, env_file: str, ws: str, out_dir: str, phase: int, timeout: int,
+                       task: str | None) -> str:
     """Run philont headless in the bundle workspace; return the proposal.json text ('' when none was written).
     Where possible (root, util-linux) it runs in the sandbox: it sees only out_dir (rw) and the parent checkout (ro)."""
     server = os.path.join(philont_dir, "server")
