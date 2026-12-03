@@ -252,6 +252,10 @@ PROPOSER_TASK_OPEN = """You are philont, improving your own code. Your workspace
                 surface gate on repo/ exactly as on submission: forbidden files, size cap, test edits, and lines
                 that mention a tool's `capability` (permission behaviour is not evolvable, so do not key on it)
 
+Budget: about {rounds} tool calls and {minutes} minutes for this whole turn. Spend at most a third of it reading;
+leave room for check.sh, test_all.sh, ./try_tasks.sh surface and at least one try run. The scripts are in ws/
+(and callable from repo/ too).
+
 Work like a developer:
 1. Read priors.md, evidence.md and archive.md. Start from the failure class that covers the MOST failed tasks and find
    the mechanism in the logs and in repo/ (grep, read the code paths those log lines come from).
@@ -283,6 +287,11 @@ proposal.json (write it with writeFile; nothing else in that file):
 If nothing you could change in repo/ within the rules addresses the dominant failure, write
   {{"kind": "none", "hypothesis": "...", "needs": "<what would have to change and where>", "support_tasks": [...]}}
 That is a valued result. Never stretch a change whose mechanism the logs do not show. Then reply with one line."""
+
+
+def open_task() -> str:
+    """The phase-3 task text, formatted (before 12-03 it went out raw, braces doubled)."""
+    return PROPOSER_TASK_OPEN.format(rounds=PROPOSER_TOOL_ROUNDS_OPEN, minutes=PROPOSER_TURN_SEC_OPEN // 60)
 
 
 CHECK_SH = r"""#!/bin/sh
@@ -340,6 +349,16 @@ def write_repo(ws: str, parent_dir: str) -> str:
         with open(path, "w") as f:
             f.write(body)
         os.chmod(path, 0o755)
+    # The 12-03 dry run ran ./check.sh from inside repo/ and lost a turn to "No such file": the scripts work from
+    # there too. The wrappers are git-excluded, so they never enter the candidate diff.
+    for name in ("check.sh", "test_all.sh", "try_tasks.sh"):
+        path = os.path.join(repo, name)
+        with open(path, "w") as f:
+            f.write(f'#!/bin/sh\nexec "$(dirname "$0")/../{name}" "$@"\n')
+        os.chmod(path, 0o755)
+    os.makedirs(os.path.join(repo, ".git", "info"), exist_ok=True)
+    with open(os.path.join(repo, ".git", "info", "exclude"), "a") as f:
+        f.write("\n/check.sh\n/test_all.sh\n/try_tasks.sh\n")
     return repo
 
 
@@ -382,6 +401,10 @@ def write_bundle(ws: str, surface: dict, parent_overrides: dict[str, str], summa
 # the default 20-minute turn with a finished patch and no proposal.json. One hour, granted the same way the
 # long-task benchmarks grant it.
 PROPOSER_TURN_SEC = 3600
+# Phase 3 is a developer loop (read, patch, check, test_all, try runs of 5-20 min each, revise). The 12-03 dry
+# run hit philont's default 40 tool rounds after reading and patching, before any test or try run.
+PROPOSER_TURN_SEC_OPEN = 7200
+PROPOSER_TOOL_ROUNDS_OPEN = 150
 
 
 def run_proposer(philont_dir: str, env_file: str, ws: str, out_dir: str, phase: int, timeout: int = PROPOSER_TURN_SEC,
@@ -399,6 +422,8 @@ def run_proposer(philont_dir: str, env_file: str, ws: str, out_dir: str, phase: 
            "PHILONT_HOME": home, "PHILONT_ROOT": home, "PHILONT_AUTONOMOUS": "0", "TELEGRAM_ENABLED": "0",
            "WECHAT_ENABLED": "0", "PHILONT_MCP_BROWSER": "0", "PHILONT_ENV_FILE": env_copy,
            "PHILONT_TURN_HARD_DEADLINE_MS": str(timeout * 1000), "npm_config_cache": os.path.join(home, ".npm")}
+    if task is not None and timeout >= PROPOSER_TURN_SEC_OPEN:
+        env["PHILONT_TOOL_LOOP_MAX"] = env["PHILONT_TOOL_LOOP_MAX_SLOW"] = str(PROPOSER_TOOL_ROUNDS_OPEN)
     cmd = ["node", os.path.join(server, "node_modules", "tsx", "dist", "cli.mjs"), os.path.join(server, "src", "headless.ts"),
            "--task", task or PROPOSER_TASK.format(phase=phase), "--workspace", ws, "--output", out_dir,
            "--timeout", str(timeout), "--memory-db", os.path.join(out_dir, "memory.sqlite"), "--preamble", "none"]

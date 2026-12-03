@@ -319,7 +319,7 @@ def cmd_step(a) -> None:
         evaluate.merge_env(s["base_env"], pov, parent_env)
         with trybench.TryService(ws, set(evolve_rows), parent_env, try_root, TIMEOUT, surface=surface) as svc:
             text = proposer.run_proposer(s["base_dir"], s["base_env"], ws, os.path.dirname(ws), int(surface.get("phase", 1)),
-                                         task=proposer.PROPOSER_TASK_OPEN)
+                                         task=proposer.open_task(), timeout=proposer.PROPOSER_TURN_SEC_OPEN)
         try_summary = svc.summary()
     else:
         text = proposer.run_proposer(s["base_dir"], s["base_env"], ws, os.path.dirname(ws), int(surface.get("phase", 1)))

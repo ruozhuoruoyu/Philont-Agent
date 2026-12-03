@@ -344,3 +344,30 @@ class SurfaceEndpoint(unittest.TestCase):
             self.assertTrue(out["passed"], out)
             self.assertEqual(svc.surface_check("bad")[0], 403)
             self.assertEqual(svc.calls, 0)
+
+
+class OpenWorkspaceUsability(unittest.TestCase):
+    def test_wrappers_in_repo_never_enter_the_diff(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            parent = os.path.join(d, "parent", "server", "src")
+            os.makedirs(parent)
+            open(os.path.join(parent, "a.ts"), "w").write("export const a = 1;\n")
+            ws = os.path.join(d, "ws")
+            os.makedirs(ws)
+            repo = proposer.write_repo(ws, os.path.join(d, "parent"))
+            for n in ("check.sh", "test_all.sh", "try_tasks.sh"):
+                self.assertTrue(os.access(os.path.join(repo, n), os.X_OK))
+            self.assertEqual(proposer.repo_diff(ws), "")
+            open(os.path.join(repo, "server", "src", "a.ts"), "w").write("export const a = 2;\n")
+            diff = proposer.repo_diff(ws)
+            self.assertIn("server/src/a.ts", diff)
+            self.assertNotIn("check.sh", diff)
+            # the wrapper reaches the ws-level script
+            out = subprocess.run(["sh", "-c", "head -2 check.sh"], cwd=repo, capture_output=True, text=True).stdout
+            self.assertIn("../check.sh", out)
+
+    def test_open_task_is_formatted_with_the_budget(self):
+        t = proposer.open_task()
+        self.assertNotIn("{{", t)
+        self.assertIn(f"{proposer.PROPOSER_TOOL_ROUNDS_OPEN} tool calls", t)
