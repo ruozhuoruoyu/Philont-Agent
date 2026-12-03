@@ -25,6 +25,8 @@ State lives in $PHILONT_EVOLVE_HOME (default ~/.philont-evolve): state.json, arc
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import re
@@ -36,7 +38,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, REPO)
-from evolve.evolver import proposer, review, sandbox, stats, trybench  # noqa: E402
+from evolve.evolver import supervisor, proposer, review, sandbox, stats, trybench  # noqa: E402
 from evolve.evolver.archive import Archive  # noqa: E402
 from evolve.evolver.surface import changed_files, check_candidate, env_overrides, load_surface, packages_of  # noqa: E402
 
@@ -138,6 +140,7 @@ def build_gate(cid: str, unit: dict, diff: str, parent_dir: str) -> tuple[bool, 
     child = os.path.join(HOME, "children", cid)
     log = os.path.join(HOME, "children", f"{cid}.build.log")
     os.makedirs(os.path.dirname(child), exist_ok=True)
+    shutil.rmtree(child, ignore_errors=True)  # a repaired candidate is rebuilt from scratch
     subprocess.run(["cp", "-a", parent_dir, child], check=True)
     patch = os.path.join(HOME, "children", f"{cid}.diff")
     with open(patch, "w") as f:
@@ -286,6 +289,81 @@ def cmd_baseline(_a) -> None:
     print(json.dumps({"parent": pid, "runs": runs}))
 
 
+REPAIR_MAX = 2  # repair rounds per step (surface / support / build / verification failures of a patch)
+
+
+def _pre_review(s, cid, candidate, prop, surface, failed, ws, parent_env, try_root):
+    """The cheap gates before the review, in order, for the candidate as it is now. Returns (failed gate or None,
+    why, child_dir, built, verified text, verify result). A verification with no task flipped is returned as gate
+    'verify' so it can be repaired; it never rejects on its own."""
+    arch = Archive(os.path.join(HOME, "archive.jsonl"))
+    if candidate.get("kind") in ("diff", "patch") and not candidate.get("diff"):
+        return "surface", "a patch candidate with no edit in its working copy", s["base_dir"], False, "", None
+    v = check_candidate(candidate, surface)
+    if not v.ok:
+        return "surface", v.reason, s["base_dir"], False, "", None
+    blocked = supervisor.blocked_reason(s, changed_files(candidate.get("diff", "")))
+    if blocked:
+        return "surface", blocked, s["base_dir"], False, "", None
+    arch.record_gate(cid, "surface", True, v.reason)
+    ok, why = proposer.support_check(prop, failed)
+    if not ok:
+        return "support", why, s["base_dir"], False, "", None
+    arch.record_gate(cid, "support", True, why)
+    if candidate.get("kind") != "patch":
+        return None, "", s["base_dir"], False, "", None
+    # Built and tested before the controller spends ~20 min running it on tasks.
+    ok, why, child_dir = build_gate(cid, unit_of(surface, candidate), candidate["diff"], s["base_dir"])
+    if not ok:
+        return "code", why, s["base_dir"], False, "", None
+    arch.record_gate(cid, "code", True, why)
+    if not (parent_env and os.path.isdir(os.path.join(ws, "repo"))):
+        return None, "", child_dir, True, "", None
+    # The controller runs the patch on the cited failed tasks itself; the review weighs that, not the proposer's
+    # account of its own try runs (12-03: it reported runs it never made).
+    vr = trybench.verify_support(ws, prop.get("support_tasks") or [], failed, parent_env,
+                                 os.path.join(try_root, f"verify-{time.strftime('%H%M%S')}"), TIMEOUT)
+    arch.record_gate(cid, "verify", vr["flipped"] > 0, vr["text"], info=True)
+    verified = trybench.render_verify(vr)
+    if vr["flipped"] == 0 and vr.get("ids"):
+        return "verify", vr["text"], child_dir, True, verified, vr
+    return None, "", child_dir, True, verified, vr
+
+
+def gates_with_repair(check, repair, fixable, max_rounds: int):
+    """Run `check` (-> tuple whose [0] is the failed gate or None); while the failure is fixable and rounds are
+    left, call `repair(result, round)` and check again. Returns (last result, rounds used)."""
+    rounds = 0
+    while True:
+        r = check()
+        if r[0] is None or not fixable(r[0]) or rounds >= max_rounds:
+            return r, rounds
+        rounds += 1
+        repair(r, rounds)
+
+
+def _repair_brief(gate: str, why: str, cid: str, vr: dict | None) -> list[str]:
+    if gate == "code":
+        log = os.path.join(HOME, "children", f"{cid}.build.log")
+        tail = open(log, errors="replace").read()[-3500:] if os.path.exists(log) else ""
+        return [f"the build gate (= ./test_all.sh) failed: {why.split(' (log ')[0]}",
+                "end of the build log:\n" + tail]
+    if gate == "verify":
+        return ["the controller ran your patch on the cited failed tasks and NONE of them passed. Its runs:\n"
+                + trybench.render_verify(vr),
+                "Find in those key log lines whether your changed code ran at all. If it did not, your diagnosis of "
+                "where the failure happens is wrong: re-read the logs and move the change, or write kind 'none'. If it "
+                "ran and changed nothing, the mechanism is not the cause."]
+    return [f"the {gate} gate rejected the proposal: {why}"]
+
+
+def _repair_turn(s, surface, ws, evolve_rows, parent_env, try_root, pov, gaps: list[str]) -> str:
+    with trybench.TryService(ws, set(evolve_rows), parent_env, try_root, TIMEOUT, surface=surface):
+        return proposer.run_proposer(s["base_dir"], s["base_env"], ws, os.path.dirname(ws), int(surface.get("phase", 1)),
+                                     task=proposer.followup_task(ws, gaps, proposer.open_task(), repair=True),
+                                     timeout=proposer.PROPOSER_TURN_SEC_OPEN)
+
+
 def cmd_step(a) -> None:
     broken = sandbox.host_problem()
     if broken:
@@ -309,7 +387,15 @@ def cmd_step(a) -> None:
     contrast = [os.path.join(HOME, "runs", runs["learn"])] if runs.get("learn") else []
     proposer.write_bundle(ws, surface, pov, summary, proposer.failure_digest(evolve_dir, contrast_dirs=contrast), arch.all(), TIMEOUT,
                           parent_dir=s["base_dir"], parent_id=pid)
-    if proposer.open_phase(surface):
+    if s.get("supervisor_blocks"):
+        with open(os.path.join(ws, "archive.md"), "a") as f:
+            f.write("\n## Blocked by the supervisor (any patch touching these is rejected)\n")
+            for path, left in sorted(s["supervisor_blocks"].items()):
+                why = next((n["why"] for n in reversed(s.get("supervisor_notes", [])) if path in n.get("files", [])), "")
+                f.write(f"- {path} ({left} more step(s)): {why}\n")
+    open_phase = proposer.open_phase(surface)
+    parent_env = try_root = None
+    if open_phase:
         # The proposer's inner loop: it may run a few evolve-pool tasks on its working copy (trybench).
         try_root = os.path.join(HOME, "try", stamp)
         os.makedirs(try_root, exist_ok=True)
@@ -357,10 +443,10 @@ def cmd_step(a) -> None:
     if try_summary is not None:
         # Proposer health, not a gate: did its own try runs flip any task the parent fails? A long run of zeros
         # says the proposer, not the gates, is what limits the loop.
-        arch.record_gate(cid, "try-self", try_summary["flipped"] > 0, try_summary["text"])
+        arch.record_gate(cid, "try-self", try_summary["flipped"] > 0, try_summary["text"], info=True)
         if try_summary.get("followups"):
             arch.record_gate(cid, "readback", True, f"{len(try_summary['followups'])} follow-up turn(s) after the workspace "
-                             f"showed: {try_summary['followups']}")
+                             f"showed: {try_summary['followups']}", info=True)
     drop_repo = lambda: shutil.rmtree(os.path.join(ws, "repo"), ignore_errors=True)  # noqa: E731
     if prop.get("kind") == "none":
         # A finding: the dominant failure is not controlled by anything on the surface. Recorded for the owner
@@ -375,38 +461,35 @@ def cmd_step(a) -> None:
         print(json.dumps({"result": "rejected", "id": cid, "gate": "surface", "why": "no edit"}))
         return
 
-    v = check_candidate(candidate, surface)
-    arch.record_gate(cid, "surface", v.ok, v.reason)
-    if not v.ok:
-        drop_repo()
-        print(json.dumps({"result": "rejected", "id": cid, "gate": "surface", "why": v.reason}))
-        return
-    ok, why = proposer.support_check(prop, failed)
-    arch.record_gate(cid, "support", ok, why)
-    if not ok:
-        drop_repo()
-        print(json.dumps({"result": "rejected", "id": cid, "gate": "support", "why": why}))
-        return
     unit = unit_of(surface, candidate)
-    child_dir, built = s["base_dir"], False
-    if candidate.get("kind") == "patch":
-        # A patch is built and tested before the controller spends ~20 min running it on tasks (12-03 run 2 step 1
-        # passed review and then failed its own new test at the build gate).
-        ok, why, child_dir = build_gate(cid, unit, candidate["diff"], s["base_dir"])
-        arch.record_gate(cid, "code", ok, why)
-        if not ok:
-            drop_repo()
-            print(json.dumps({"result": "rejected", "id": cid, "gate": "code", "why": why}))
-            return
-        built = True
-    verified = ""
-    if candidate.get("kind") == "patch" and os.path.isdir(os.path.join(ws, "repo")):
-        # The controller runs the patch on the cited failed tasks itself; the review weighs that, not the
-        # proposer's account of its own try runs (12-03: it reported runs it never made). Non-blocking here.
-        vr = trybench.verify_support(ws, prop.get("support_tasks") or [], failed, parent_env,
-                                     os.path.join(try_root, "verify"), TIMEOUT)
-        arch.record_gate(cid, "verify", vr["flipped"] > 0, vr["text"])
-        verified = trybench.render_verify(vr)
+    child_dir, built, verified = s["base_dir"], False, ""
+    def check():
+        return _pre_review(s, cid, candidate, prop, surface, failed, ws, parent_env, try_root)
+
+    def repair(r, n):
+        gate, why, vr = r[0], r[1], r[5]
+        arch.record_gate(cid, "repair", True, f"round {n}: sent back after {gate}: {why[:400]}", info=True)
+        text = _repair_turn(s, surface, ws, evolve_rows, parent_env, try_root, pov, _repair_brief(gate, why, cid, vr))
+        newprop = proposer.parse_proposal(text) or {}
+        prop.update({k: v for k, v in newprop.items() if k != "diff"})
+        candidate.update({"diff": proposer.repo_diff(ws), "protocol": prop.get("protocol", "fresh"),
+                          "test_changes": prop.get("test_changes", "")})
+        if sandbox.available():  # repo_diff ran git as root; the next repair turn runs as the sandbox user
+            sandbox.chown_tree(os.path.join(ws, "repo", ".git"))
+        prop["diff"] = candidate["diff"]
+        arch.update(cid, candidate=candidate, hypothesis=prop.get("hypothesis", ""), predicted=prop.get("predicted", ""))
+
+    # A fixable failure goes back to the proposer in the same workspace, with what the gate saw, instead of
+    # costing the whole step (owner 2026-12-03: correct problems as they happen, do not waste the run).
+    can_repair = candidate.get("kind") == "patch" and open_phase
+    (gate, why, child_dir, built, verified, vr), repairs = gates_with_repair(
+        check, repair, lambda g: can_repair and g in ("surface", "support", "code", "verify"), REPAIR_MAX)
+    unit = unit_of(surface, candidate)
+    if gate is not None and gate != "verify":
+        arch.record_gate(cid, gate, False, why)
+        drop_repo()
+        print(json.dumps({"result": "rejected", "id": cid, "gate": gate, "why": why, "repairs": repairs}))
+        return
     drop_repo()
     closed = proposer.closed_units([r for r in arch.all() if r["id"] != cid], pid)
     keys = unit.get("files") or [unit["id"], unit.get("path", "")]
@@ -504,6 +587,41 @@ def cmd_approve(a) -> None:
     print(f"parent is now {a.cid}; run `loop.py baseline` to record its evolve-pool run")
 
 
+class _Tee(io.TextIOBase):
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, x):
+        for st in self.streams:
+            st.write(x)
+        return len(x)
+
+    def flush(self):
+        for st in self.streams:
+            st.flush()
+
+
+def supervised_step(a) -> None:
+    """One step, then the supervisor's look at the recent steps (supervisor.py). A stop finding prints the stop
+    result last, so run_steps.sh ends the run with the supervisor's reason."""
+    started = time.time()
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(_Tee(sys.stdout, buf)):
+        cmd_step(a)
+    lines = [l for l in buf.getvalue().splitlines() if l.strip().startswith("{")]
+    try:
+        result = json.loads(lines[-1]) if lines else {"result": "unknown"}
+    except json.JSONDecodeError:
+        result = {"result": "unknown"}
+    if a.dry_run:
+        return
+    s = load_state()
+    row = Archive(os.path.join(HOME, "archive.jsonl")).get(result.get("id")) if result.get("id") else None
+    stop = supervisor.after_step(HOME, s, save_state, result, started, row, sandbox.host_problem())
+    if stop:
+        print(json.dumps(stop, ensure_ascii=False))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -520,6 +638,8 @@ def main() -> None:
     ap_ = sub.add_parser("approve")
     ap_.add_argument("cid")
     a = ap.parse_args()
+    if a.cmd == "step":
+        return supervised_step(a)
     {"init": cmd_init, "baseline": cmd_baseline, "step": cmd_step, "approve": cmd_approve}[a.cmd](a)
 
 

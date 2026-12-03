@@ -91,3 +91,14 @@ patch, cross-task support, reward-blind review. HGM: clade-level selection. GEPA
 - The proposer and the review see only the coarse sealed outcome (`proposer.gate_detail`).
 - `./try_tasks.sh surface` runs the surface gate on the working copy; each proposal's try runs are recorded as a
   non-blocking `try` entry (tasks the parent fails that passed).
+
+## Repair rounds and the supervisor (2026-12-03, owner: "add supervision, correct problems as they happen")
+
+- In a step, a patch that fails the surface/support check, the build, or whose controller verification flips
+  none of its cited tasks goes back to the proposer in the same workspace with what the gate saw (failing tests
+  and the build log tail, or the verification runs): up to `REPAIR_MAX` (2) repair rounds before the step rejects.
+  Order for patches: surface -> support -> build -> verify -> review -> screen -> sealed.
+- After every step `supervisor.py` looks at the steps run under the current evolver code and acts without a
+  model call: host fault, 3 steps with no proposal/edit, 3 red builds in a row, or 6 steps never reaching the
+  screen stop the run (`SUPERVISOR_ALERT`, `supervisor.log`); 3 rejected patches in a row on the same source file
+  with no cited task flipped block that file for 3 steps (surface check + a section in the proposer's archive).

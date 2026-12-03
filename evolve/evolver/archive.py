@@ -33,13 +33,18 @@ class Archive:
                       "predicted": predicted, "status": "proposed", "gates": [], "created": time.time()})
         return cid
 
-    def record_gate(self, cid: str, gate: str, passed: bool, detail: str) -> None:
+    def record_gate(self, cid: str, gate: str, passed: bool, detail: str, info: bool = False) -> None:
+        """`info`: a record that never rejects (proposer health, controller verification, repair rounds)."""
         row = self._rows().get(cid, {})
-        gates = row.get("gates", []) + [{"gate": gate, "passed": passed, "detail": detail, "at": time.time()}]
+        gates = row.get("gates", []) + [{"gate": gate, "passed": passed, "detail": detail, "at": time.time(),
+                                         **({"info": True} if info else {})}]
         update: dict = {"id": cid, "gates": gates}
-        if not passed:
+        if not passed and not info:
             update["status"] = f"rejected:{gate}"
         self._append(update)
+
+    def update(self, cid: str, **fields) -> None:
+        self._append({"id": cid, **fields})
 
     def set_status(self, cid: str, status: str, **extra) -> None:
         self._append({"id": cid, "status": status, **extra})

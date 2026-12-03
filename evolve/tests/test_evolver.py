@@ -323,3 +323,21 @@ class ContemporaneousControl(unittest.TestCase):
             self.assertEqual(st["sealed_budget"]["used"], loop.SEALED_DECISIONS_PER_DRAW)
         finally:
             loop.evaluate_run, loop.evaluate_compare, loop.save_state = orig
+
+
+class RepairLoop(unittest.TestCase):
+    def test_fixable_failures_are_repaired_up_to_the_cap(self):
+        from evolve.evolver import loop
+        results = iter([("code", "t1 fails"), ("verify", "0 passed"), (None, "")])
+        repaired = []
+        r, n = loop.gates_with_repair(lambda: next(results), lambda r, k: repaired.append((r[0], k)),
+                                      lambda g: g in ("code", "verify"), 2)
+        self.assertEqual((r[0], n), (None, 2))
+        self.assertEqual(repaired, [("code", 1), ("verify", 2)])
+
+    def test_cap_and_unfixable_stop_the_loop(self):
+        from evolve.evolver import loop
+        r, n = loop.gates_with_repair(lambda: ("code", "x"), lambda r, k: None, lambda g: True, 2)
+        self.assertEqual((r[0], n), ("code", 2))
+        r, n = loop.gates_with_repair(lambda: ("support", "x"), lambda r, k: None, lambda g: g == "code", 2)
+        self.assertEqual((r[0], n), ("support", 0))

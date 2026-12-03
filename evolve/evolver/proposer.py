@@ -510,8 +510,22 @@ The original task, for reference:
 {task}"""
 
 
-def followup_task(ws: str, gaps: list[str], task: str) -> str:
-    return FOLLOWUP_TASK.format(gaps="\n".join(f"- {g}" for g in gaps), ws=ws, task=task)
+REPAIR_TASK = """The controller took your proposal through its gates and one failed. Fix it in the same workspace ({ws});
+your edits under repo/ are still there. What the gate saw:
+{gaps}
+Work like a developer fixing a red build: reproduce it (./check.sh <the failing test file>, ./test_all.sh), fix the
+cause in your patch (or, if a test you added was wrong, the test), and check again before you end. Update
+proposal.json if the hypothesis or the support tasks changed. If the failure shows your mechanism is not the cause,
+write the kind "none" proposal instead.
+
+The original task, for reference:
+
+{task}"""
+
+
+def followup_task(ws: str, gaps: list[str], task: str, repair: bool = False) -> str:
+    body = REPAIR_TASK if repair else FOLLOWUP_TASK
+    return body.format(gaps="\n".join(f"- {g}" for g in gaps), ws=ws, task=task)
 
 
 def parse_proposal(text: str) -> dict | None:
