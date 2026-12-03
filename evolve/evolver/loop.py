@@ -387,6 +387,18 @@ def cmd_step(a) -> None:
         drop_repo()
         print(json.dumps({"result": "rejected", "id": cid, "gate": "support", "why": why}))
         return
+    unit = unit_of(surface, candidate)
+    child_dir, built = s["base_dir"], False
+    if candidate.get("kind") == "patch":
+        # A patch is built and tested before the controller spends ~20 min running it on tasks (12-03 run 2 step 1
+        # passed review and then failed its own new test at the build gate).
+        ok, why, child_dir = build_gate(cid, unit, candidate["diff"], s["base_dir"])
+        arch.record_gate(cid, "code", ok, why)
+        if not ok:
+            drop_repo()
+            print(json.dumps({"result": "rejected", "id": cid, "gate": "code", "why": why}))
+            return
+        built = True
     verified = ""
     if candidate.get("kind") == "patch" and os.path.isdir(os.path.join(ws, "repo")):
         # The controller runs the patch on the cited failed tasks itself; the review weighs that, not the
@@ -396,7 +408,6 @@ def cmd_step(a) -> None:
         arch.record_gate(cid, "verify", vr["flipped"] > 0, vr["text"])
         verified = trybench.render_verify(vr)
     drop_repo()
-    unit = unit_of(surface, candidate)
     closed = proposer.closed_units([r for r in arch.all() if r["id"] != cid], pid)
     keys = unit.get("files") or [unit["id"], unit.get("path", "")]
     prior = "\n".join(dict.fromkeys(f"- {k}: {closed[k]}" for k in keys if k in closed))
@@ -405,14 +416,15 @@ def cmd_step(a) -> None:
     if rv["verdict"] != "supported":
         print(json.dumps({"result": "rejected", "id": cid, "gate": "review", "why": rv.get("reason", "")}))
         return
-    # Code gate after the review: building a patched child costs a copy and two test suites, so only
-    # candidates whose evidence holds up get one.
-    child_dir = s["base_dir"]
-    if candidate["kind"] in ("diff", "patch"):
+    # Patches were built above, before verification; a module diff or param is checked here, after the review.
+    if built:
+        ok = True
+    elif candidate["kind"] == "diff":
         ok, why, child_dir = build_gate(cid, unit, candidate["diff"], s["base_dir"])
     else:
         ok, why = code_gate(unit, s["base_dir"])
-    arch.record_gate(cid, "code", ok, why)
+    if not built:
+        arch.record_gate(cid, "code", ok, why)
     if not ok:
         print(json.dumps({"result": "rejected", "id": cid, "gate": "code", "why": why}))
         return
