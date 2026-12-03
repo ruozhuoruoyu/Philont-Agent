@@ -4,6 +4,8 @@ listed unit and nothing else.
 A candidate is a dict:
   {"kind": "param", "unit": "<param id>", "value": <int|str>}            T0: an env override, no code change
   {"kind": "diff",  "unit": "<module/segment id>", "diff": "<git diff>"}  T1/T2: a patch confined to the unit's path
+  {"kind": "patch", "diff": "<git diff>", "test_changes": "..."}         phase 3: a patch anywhere under the open
+                                                                         roots, outside `never`, within a size cap
 """
 from __future__ import annotations
 
@@ -66,6 +68,78 @@ def changed_files(diff: str) -> list[str]:
     return out
 
 
+def _file_blocks(diff: str) -> list[tuple[str, str]]:
+    """(path, block text) per file of a git diff."""
+    parts = re.split(r"(?m)^(?=diff --git )", diff)
+    out = []
+    for part in parts:
+        m = _DIFF_FILE_RE.match(part)
+        if m:
+            out.append((m.group(2), part))
+    return out
+
+
+def changed_line_count(diff: str) -> int:
+    return sum(1 for l in diff.splitlines()
+               if (l.startswith("+") and not l.startswith("+++")) or (l.startswith("-") and not l.startswith("---")))
+
+
+def test_edits(diff: str, test_globs: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """(new test files, existing test files with removed or changed lines, deleted test files)."""
+    new, changed, deleted = [], [], []
+    for path, block in _file_blocks(diff):
+        if not matches_never(path, test_globs):
+            continue
+        if re.search(r"(?m)^new file mode", block):
+            new.append(path)
+        elif re.search(r"(?m)^deleted file mode", block):
+            deleted.append(path)
+        elif any(l.startswith("-") and not l.startswith("---") for l in block.splitlines()):
+            changed.append(path)
+    return new, changed, deleted
+
+
+def check_open_patch(candidate: dict, surface: dict) -> Verdict:
+    """Phase 3: the whole repository is evolvable except `never`. Existing tests may gain cases but not lose or
+    change any line unless the proposal names each edited test in `test_changes` (the review then rules on it);
+    deleting a test file is never allowed."""
+    o = surface.get("open", {})
+    if int(surface.get("phase", 1)) < int(o.get("enabled_from_phase", 99)):
+        return Verdict(False, f"open patches start at phase {o.get('enabled_from_phase')}, surface is at phase {surface.get('phase')}")
+    diff = candidate.get("diff", "")
+    files = changed_files(diff)
+    if not files:
+        return Verdict(False, "the patch touches no file")
+    bad_never = [f for f in files if matches_never(f, surface.get("never", []))]
+    if bad_never:
+        return Verdict(False, f"touches never-evolvable path(s) {bad_never}")
+    outside = [f for f in files if not matches_never(f, o.get("roots", []))]
+    if outside:
+        return Verdict(False, f"touches path(s) outside the open roots {outside}")
+    for pat in o.get("forbidden_line_patterns", []):
+        hit = [l for l in diff.splitlines() if l[:1] in "+-" and not l.startswith(("+++", "---")) and re.search(pat, l)]
+        if hit:
+            return Verdict(False, f"changes a line matching {pat!r} (permission behaviour is not evolvable): {hit[0][:120]}")
+    n = changed_line_count(diff)
+    cap = int(o.get("max_changed_lines", 400))
+    if n > cap:
+        return Verdict(False, f"{n} changed lines over the cap of {cap}: split it into smaller candidates")
+    new, changed, deleted = test_edits(diff, o.get("test_paths", []))
+    if deleted:
+        return Verdict(False, f"deletes test file(s) {deleted}")
+    if changed and not str(candidate.get("test_changes") or "").strip():
+        return Verdict(False, f"removes or changes lines of existing test(s) {changed} without naming them in test_changes")
+    note = f"; adds tests in {new}" if new else ""
+    note += f"; EDITS EXISTING TESTS {changed} (review must rule)" if changed else ""
+    return Verdict(True, f"{len(files)} file(s), {n} changed lines{note}")
+
+
+def packages_of(files: list[str]) -> list[str]:
+    """Top-level packages a patch touches (agent-* before server: the server consumes their builds)."""
+    tops = list(dict.fromkeys(f.split("/", 1)[0] for f in files))
+    return sorted([t for t in tops if t.startswith("agent-")]) + (["server"] if "server" in tops else [])
+
+
 def check_candidate(candidate: dict, surface: dict) -> Verdict:
     kind = candidate.get("kind")
     unit = candidate.get("unit")
@@ -86,6 +160,8 @@ def check_candidate(candidate: dict, surface: dict) -> Verdict:
         else:
             return Verdict(False, f"{unit}: unsupported param type {p['type']!r}")
         return Verdict(True, f"param {p['env']}={v}")
+    if kind == "patch":
+        return check_open_patch(candidate, surface)
     if kind == "diff":
         u, enabled_from = _path_unit(surface, unit)
         if u is None:

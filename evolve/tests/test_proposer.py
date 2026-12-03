@@ -177,7 +177,7 @@ class FindingsClosedUnitsAndPatches(unittest.TestCase):
 
     def test_a_module_edit_becomes_a_repo_relative_diff_the_surface_accepts(self):
         from evolve.evolver.surface import check_candidate
-        surface = load_surface()
+        surface = {**load_surface(), "phase": 2}  # the module-unit path (phase 2); phase 3 is the full working copy
         unit = next(u for u in surface["modules"]["units"] if u["id"] == "skill_relevance_llm")
         with tempfile.TemporaryDirectory() as d:
             parent = os.path.join(d, "parent")
@@ -199,6 +199,41 @@ class FindingsClosedUnitsAndPatches(unittest.TestCase):
             self.assertTrue(v.ok, v.reason)
             other = diff.replace(unit["path"], "server/src/chat-handler.ts")
             self.assertFalse(check_candidate({"kind": "diff", "unit": "skill_relevance_llm", "diff": other}, surface).ok)
+
+    def test_phase3_workspace_is_a_full_copy_whose_edits_are_the_candidate(self):
+        surface = load_surface()
+        with tempfile.TemporaryDirectory() as d:
+            parent = os.path.join(d, "parent")
+            os.makedirs(os.path.join(parent, "server", "src"))
+            with open(os.path.join(parent, "server", "src", "m.ts"), "w") as f:
+                f.write("const a = 1;\n")
+            ws = os.path.join(d, "ws")
+            proposer.write_bundle(ws, surface, {}, {}, [], [], 1200, parent_dir=parent)
+            self.assertTrue(os.access(os.path.join(ws, "check.sh"), os.X_OK))
+            self.assertTrue(os.access(os.path.join(ws, "test_all.sh"), os.X_OK))
+            self.assertEqual(proposer.repo_diff(ws), "")
+            with open(os.path.join(ws, "repo", "server", "src", "m.ts"), "w") as f:
+                f.write("const a = 2;\n")
+            os.makedirs(os.path.join(ws, "repo", "server", "tests"))
+            with open(os.path.join(ws, "repo", "server", "tests", "m.test.ts"), "w") as f:
+                f.write("test('m', () => {});\n")
+            diff = proposer.repo_diff(ws)
+            self.assertIn("diff --git a/server/src/m.ts b/server/src/m.ts", diff)
+            self.assertIn("+const a = 2;", diff)
+            self.assertIn("new file mode", diff)
+            from evolve.evolver.surface import check_candidate
+            v = check_candidate({"kind": "patch", "diff": diff}, surface)
+            self.assertTrue(v.ok, v.reason)
+        self.assertIn("./check.sh", proposer.PROPOSER_TASK_OPEN)
+        self.assertIn("test_changes", proposer.PROPOSER_TASK_OPEN)
+
+    def test_a_rejected_patch_closes_every_file_it_touched(self):
+        d = "diff --git a/server/src/a.ts b/server/src/a.ts\n+x\ndiff --git a/server/src/b.ts b/server/src/b.ts\n+y\n"
+        rows = [{"id": "c1", "parent": "root", "status": "rejected:sealed", "candidate": {"kind": "patch", "diff": d},
+                 "gates": [{"gate": "sealed", "passed": False, "detail": "-4 pts"}]}]
+        closed = proposer.closed_units(rows, "root")
+        self.assertEqual(closed, {"server/src/a.ts": "-4 pts", "server/src/b.ts": "-4 pts"})
+        self.assertNotIn("+x", proposer.render_archive(rows, "root"))  # the archive lists files, not the whole diff
 
     def test_review_of_a_patch_shows_the_diff_and_the_earlier_rejection(self):
         from evolve.evolver import review
@@ -250,6 +285,33 @@ ok 1087 - fine
                           " [Cannot access 'isActionCall' before initialization]"])
         self.assertEqual(loop._headline("failing tests: a\n# duration_ms 1"), "failing tests: a")
         self.assertEqual(loop._headline("error TS2304\nlast"), "last")
+
+
+class Sandbox(unittest.TestCase):
+    @unittest.skipUnless(__import__("evolve.evolver.sandbox", fromlist=["x"]).available(), "needs root and util-linux")
+    def test_only_the_mounted_dirs_are_visible_and_ro_is_read_only(self):
+        import subprocess
+        from evolve.evolver import sandbox
+        base = os.path.join(os.path.expanduser("~"), ".philont-sbx-test")
+        rw, ro, secret = (os.path.join(base, n) for n in ("rw", "ro", "secret"))
+        for p in (rw, ro, secret):
+            os.makedirs(p, exist_ok=True)
+        try:
+            with open(os.path.join(secret, "answer"), "w") as f:
+                f.write("42")
+            sandbox.chown_tree(rw)
+            script = (f"id -u; ls {secret}/answer 2>/dev/null && echo LEAK; echo hi > {rw}/f && echo rw-ok; "
+                      f"touch {ro}/x 2>/dev/null && echo RO-WRITABLE; env | grep -v -E '^(PATH|PWD|SHLVL|_)=' | grep -c . ")
+            p = subprocess.run(sandbox.wrap(["sh", "-c", script], {"PATH": "/usr/bin:/bin"}, rw=[rw], ro=[ro], cwd=rw),
+                               capture_output=True, text=True, timeout=60)
+            out = p.stdout.split()
+            self.assertEqual(out[0], "65534", p.stderr)
+            self.assertNotIn("LEAK", out)
+            self.assertIn("rw-ok", out)
+            self.assertNotIn("RO-WRITABLE", out)
+            self.assertEqual(out[-1], "0")  # nothing inherited beyond what sh itself sets
+        finally:
+            subprocess.run(["rm", "-rf", base])
 
 
 if __name__ == "__main__":

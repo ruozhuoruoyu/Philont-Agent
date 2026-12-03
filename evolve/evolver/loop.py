@@ -36,9 +36,9 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, REPO)
-from evolve.evolver import proposer, review, stats  # noqa: E402
+from evolve.evolver import proposer, review, sandbox, stats, trybench  # noqa: E402
 from evolve.evolver.archive import Archive  # noqa: E402
-from evolve.evolver.surface import check_candidate, env_overrides, load_surface  # noqa: E402
+from evolve.evolver.surface import changed_files, check_candidate, env_overrides, load_surface, packages_of  # noqa: E402
 
 EVALUATE = os.path.join(REPO, "evolve", "evaluators", "appworld", "evaluate.py")
 HOME = os.environ.get("PHILONT_EVOLVE_HOME", os.path.expanduser("~/.philont-evolve"))
@@ -60,27 +60,42 @@ def save_state(s: dict) -> None:
 
 
 def evaluate_run(s: dict, name: str, pool_key: str, seeds: int, overrides: dict[str, str], candidate_dir: str,
-                 protocol: str = "fresh", phase: str = "all") -> dict:
+                 protocol: str = "fresh", phase: str = "all", limit: int = 0) -> dict:
     cmd = [sys.executable, EVALUATE, "run", "--name", name, "--candidate-dir", candidate_dir, "--base-env", s["base_env"],
            "--pool", s["pools"][pool_key], "--seeds", str(seeds), "--slices", str(s.get("slices", 4)), "--timeout", str(TIMEOUT)]
     if protocol == "learn-freeze":
         cmd += ["--memory", "learn-freeze", "--learn-pool", s["pools"]["evolve"], "--phase", phase]
     for k, v in overrides.items():
         cmd += ["--override", f"{k}={v}"]
+    if limit:
+        cmd += ["--limit", str(limit)]
     p = subprocess.run(cmd, capture_output=True, text=True, check=True)
     return json.loads(p.stdout.strip().splitlines()[-1])
 
 
 def unit_of(surface: dict, candidate: dict) -> dict:
+    if candidate.get("kind") == "patch":
+        files = changed_files(candidate.get("diff", ""))
+        return {"id": "patch", "path": ", ".join(files), "files": files, "packages": packages_of(files),
+                "protocol": candidate.get("protocol") if candidate.get("protocol") in ("fresh", "learn-freeze") else "fresh",
+                "note": "a whole-repository patch (phase 3); the files it touches are listed above"}
     uid = candidate.get("unit")
     if candidate.get("kind") == "diff":
         return next((u for u in surface.get("modules", {}).get("units", []) if u["id"] == uid), {"id": uid})
     return next((p for p in surface.get("params", []) if p["id"] == uid), {"id": uid})
 
 
-def _run(cmd: list[str], cwd: str, timeout: int) -> tuple[bool, str]:
+def _run(cmd: list[str], cwd: str, timeout: int, jail: str | None = None) -> tuple[bool, str]:
+    """Run a build/test step; with `jail` (a child checkout) the step runs in the sandbox with only that
+    directory mounted, because a candidate's tests are code the proposer wrote."""
     try:
-        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        if jail and sandbox.available():
+            home = os.path.join(jail, ".build-home")
+            os.makedirs(home, exist_ok=True)
+            env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": home, "npm_config_cache": os.path.join(home, ".npm")}
+            p = subprocess.run(sandbox.wrap(cmd, env, rw=[jail], ro=[], cwd=cwd), capture_output=True, text=True, timeout=timeout)
+        else:
+            p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return False, f"{' '.join(cmd)}: timed out after {timeout}s"
     out = (p.stdout + "\n" + p.stderr).strip()
@@ -127,14 +142,21 @@ def build_gate(cid: str, unit: dict, diff: str, parent_dir: str) -> tuple[bool, 
     patch = os.path.join(HOME, "children", f"{cid}.diff")
     with open(patch, "w") as f:
         f.write(diff)
-    steps = [(["git", "apply", "--whitespace=nowarn", patch], child, 60)]
-    if unit.get("package") == "agent-memory":
-        steps.append((["npm", "test"], os.path.join(child, "agent-memory"), 1800))  # tsc (rebuilds dist) + tests
-    steps += [(["npx", "tsc", "--noEmit", "-p", "."], os.path.join(child, "server"), 600),
-              (["npm", "test"], os.path.join(child, "server"), 2400)]
+    steps = [(["git", "apply", "--whitespace=nowarn", patch], child, 60, False)]
+    pkgs = unit.get("packages") or (["agent-memory", "server"] if unit.get("package") == "agent-memory" else ["server"])
+    for pkg in pkgs:
+        if pkg == "server":
+            continue
+        # tsc rebuilds the package's dist (the server consumes it), then its own suite.
+        steps.append((["npm", "run", "build"], os.path.join(child, pkg), 900, True))
+        steps.append((["npm", "test"], os.path.join(child, pkg), 1800, True))
+    steps += [(["npx", "tsc", "--noEmit", "-p", "."], os.path.join(child, "server"), 600, True),
+              (["npm", "test"], os.path.join(child, "server"), 2400, True)]
+    if sandbox.available():
+        sandbox.chown_tree(child)
     with open(log, "w") as lf:
-        for cmd, cwd, t in steps:
-            ok, tail = _run(cmd, cwd, t)
+        for cmd, cwd, t, jailed in steps:
+            ok, tail = _run(cmd, cwd, t, jail=child if jailed else None)
             lf.write(f"$ {' '.join(cmd)}  (in {os.path.relpath(cwd, child) or '.'})\n{tail}\n\n")
             if not ok:
                 shutil.rmtree(child, ignore_errors=True)
@@ -154,10 +176,28 @@ def code_gate(unit: dict, parent_dir: str) -> tuple[bool, str]:
     return True, f"{unit['env']} read by {unit['source']}"
 
 
-def evaluate_compare(s: dict, parent_names: list[str], child_name: str) -> dict:
-    p = subprocess.run([sys.executable, EVALUATE, "compare", "--pool", s["pools"]["sealed"], "--parent", ",".join(parent_names),
-                        "--child", child_name, "--band-from", ",".join(parent_names)], capture_output=True, text=True, check=True)
+def evaluate_compare(s: dict, parent_names: list[str], child_name: str, sequential: bool = False, final: bool = False) -> dict:
+    cmd = [sys.executable, EVALUATE, "compare", "--pool", s["pools"]["sealed"], "--parent", ",".join(parent_names),
+           "--child", child_name, "--band-from", ",".join(parent_names)]
+    cmd += ["--sequential"] if sequential else []
+    cmd += ["--final"] if final else []
+    p = subprocess.run(cmd, capture_output=True, text=True, check=True)
     return json.loads(p.stdout.strip().splitlines()[-1])
+
+
+SEQ_BATCH = 20  # sealed tasks per sequential batch (× 2 seeds)
+
+
+def sealed_sequential(s: dict, parent_sealed: list[str], child_name: str, overrides: dict[str, str], child_dir: str) -> dict:
+    """Run the sealed pool in batches and stop as soon as the sequential test decides (stats.decide_sequential).
+    The controller never learns the pool size from the pool file: the evaluator reports it with each decision."""
+    limit = 0
+    while True:
+        limit += SEQ_BATCH
+        evaluate_run(s, child_name, "sealed", 2, overrides, child_dir, limit=limit)
+        d = evaluate_compare(s, parent_sealed, child_name, sequential=True)
+        if d["state"] != "continue":
+            return d
 
 
 def open_rows(name: str) -> dict[str, dict]:
@@ -225,13 +265,31 @@ def cmd_step(a) -> None:
     contrast = [os.path.join(HOME, "runs", runs["learn"])] if runs.get("learn") else []
     proposer.write_bundle(ws, surface, pov, summary, proposer.failure_digest(evolve_dir, contrast_dirs=contrast), arch.all(), TIMEOUT,
                           parent_dir=s["base_dir"], parent_id=pid)
-    text = proposer.run_proposer(s["base_dir"], s["base_env"], ws, os.path.dirname(ws), int(surface.get("phase", 1)))
+    if proposer.open_phase(surface):
+        # The proposer's inner loop: it may run a few evolve-pool tasks on its working copy (trybench).
+        try_root = os.path.join(HOME, "try", stamp)
+        os.makedirs(try_root, exist_ok=True)
+        parent_env = os.path.join(try_root, "parent.env")
+        sys.path.insert(0, os.path.dirname(EVALUATE))
+        import evaluate  # noqa: E402
+        evaluate.merge_env(s["base_env"], pov, parent_env)
+        with trybench.TryService(ws, set(evolve_rows), parent_env, try_root, TIMEOUT):
+            text = proposer.run_proposer(s["base_dir"], s["base_env"], ws, os.path.dirname(ws), int(surface.get("phase", 1)),
+                                         task=proposer.PROPOSER_TASK_OPEN)
+    else:
+        text = proposer.run_proposer(s["base_dir"], s["base_env"], ws, os.path.dirname(ws), int(surface.get("phase", 1)))
     prop = proposer.parse_proposal(text)
     if prop is None:
         print(json.dumps({"result": "no-proposal", "workspace": ws}))
         return
     candidate = {k: prop[k] for k in ("kind", "unit", "value") if k in prop}
-    if candidate.get("kind") == "diff":
+    if candidate.get("kind") == "patch":
+        # The diff is the working copy against the parent baseline, never text from the proposer's JSON.
+        candidate.update({"diff": proposer.repo_diff(ws), "protocol": prop.get("protocol", "fresh"),
+                          "test_changes": prop.get("test_changes", "")})
+        prop["diff"] = candidate["diff"]
+        shutil.rmtree(os.path.join(ws, "repo"), ignore_errors=True)  # the diff is kept; the 0.5 GB copy is not
+    elif candidate.get("kind") == "diff":
         # The diff is computed from the files, never taken from the proposer's JSON.
         candidate["diff"] = proposer.candidate_diff(ws, unit_of(surface, candidate).get("path", ""))
         prop["diff"] = candidate["diff"]
@@ -242,8 +300,8 @@ def cmd_step(a) -> None:
         arch.set_status(cid, "finding", needs=prop.get("needs", ""), support_tasks=prop.get("support_tasks", []))
         print(json.dumps({"result": "finding", "id": cid, "why": prop.get("hypothesis", ""), "needs": prop.get("needs", "")}))
         return
-    if candidate.get("kind") == "diff" and not candidate["diff"]:
-        arch.record_gate(cid, "surface", False, "kind diff but candidate/ holds no edit to the unit's file")
+    if candidate.get("kind") in ("diff", "patch") and not candidate["diff"]:
+        arch.record_gate(cid, "surface", False, "a patch candidate with no edit in its working copy")
         print(json.dumps({"result": "rejected", "id": cid, "gate": "surface", "why": "no edit"}))
         return
 
@@ -258,7 +316,9 @@ def cmd_step(a) -> None:
         print(json.dumps({"result": "rejected", "id": cid, "gate": "support", "why": why}))
         return
     unit = unit_of(surface, candidate)
-    prior = proposer.closed_units([r for r in arch.all() if r["id"] != cid], pid).get(unit["id"], "")
+    closed = proposer.closed_units([r for r in arch.all() if r["id"] != cid], pid)
+    keys = unit.get("files") or [unit["id"], unit.get("path", "")]
+    prior = "\n".join(dict.fromkeys(f"- {k}: {closed[k]}" for k in keys if k in closed))
     rv = review.review(prop, unit, proposer.failure_digest(evolve_dir, max_tasks=10**6), s["base_env"], prior_rejection=prior)
     arch.record_gate(cid, "review", rv["verdict"] == "supported", f"{rv['verdict']} ({rv['tasks_supporting']} tasks): {rv.get('reason', '')}")
     if rv["verdict"] != "supported":
@@ -267,7 +327,7 @@ def cmd_step(a) -> None:
     # Code gate after the review: building a patched child costs a copy and two test suites, so only
     # candidates whose evidence holds up get one.
     child_dir = s["base_dir"]
-    if candidate["kind"] == "diff":
+    if candidate["kind"] in ("diff", "patch"):
         ok, why, child_dir = build_gate(cid, unit, candidate["diff"], s["base_dir"])
     else:
         ok, why = code_gate(unit, s["base_dir"])
@@ -303,8 +363,12 @@ def cmd_step(a) -> None:
     if not screen_ok:
         print(json.dumps({"result": "rejected", "id": cid, "gate": "screen"}))
         return
-    evaluate_run(s, child_name, "sealed", 2, child_ov, child_dir, protocol, phase="test")
-    d = evaluate_compare(s, parent_sealed, child_name)
+    if protocol == "learn-freeze":
+        # The learn phase already ran in full; the test phase runs whole and is judged once by the same rule.
+        evaluate_run(s, child_name, "sealed", 2, child_ov, child_dir, protocol, phase="test")
+        d = evaluate_compare(s, parent_sealed, child_name, sequential=True, final=True)
+    else:
+        d = sealed_sequential(s, parent_sealed, child_name, child_ov, child_dir)
     arch.record_gate(cid, "sealed", d["accept"], f"{protocol}: " + "; ".join(d["reasons"]))
     if not d["accept"]:
         print(json.dumps({"result": "rejected", "id": cid, "gate": "sealed", "why": d["reasons"]}))

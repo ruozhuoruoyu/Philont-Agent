@@ -20,6 +20,8 @@ import re
 import shutil
 import subprocess
 
+from evolve.evolver import sandbox
+
 PRIORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "priors.md")
 
 KEY_LINE = re.compile(
@@ -124,14 +126,20 @@ def render_evidence(summary: dict, digest: list[dict], timeout: int) -> str:
 
 
 def closed_units(rows: list[dict], parent: str) -> dict[str, str]:
-    """Units already rejected for this parent, with the last rejection reason. Re-proposing one needs evidence
-    of a kind that rejection did not consider (the proposer must name it in `new_evidence`)."""
+    """Units and files already rejected for this parent, with the last rejection reason. A rejected patch closes
+    every file it touched (and a module unit its id): re-proposing there needs evidence of a kind that rejection
+    did not consider (named in `new_evidence`)."""
+    from evolve.evolver.surface import changed_files
     out: dict[str, str] = {}
     for r in rows:
         c = r.get("candidate") or {}
-        if r.get("parent") == parent and str(r.get("status", "")).startswith("rejected") and c.get("unit"):
-            failed = [g for g in r.get("gates", []) if not g["passed"]]
-            out[c["unit"]] = failed[-1]["detail"] if failed else r["status"]
+        if r.get("parent") != parent or not str(r.get("status", "")).startswith("rejected"):
+            continue
+        failed = [g for g in r.get("gates", []) if not g["passed"]]
+        why = failed[-1]["detail"] if failed else r["status"]
+        keys = ([c["unit"]] if c.get("unit") else []) + changed_files(c.get("diff", ""))
+        for k in keys:
+            out[k] = why
     return out
 
 
@@ -141,8 +149,8 @@ def render_archive(rows: list[dict], parent: str = "root") -> str:
     lines = ["# Earlier candidates", ""]
     closed = closed_units(rows, parent)
     if closed:
-        lines.append("## Units already rejected for the current parent")
-        lines.append("A rejection closes the UNIT, not just the argument that was made for it. Propose one of these again only")
+        lines.append("## Units and files already rejected for the current parent")
+        lines.append("A rejection closes the UNIT (and every file it patched), not just the argument made for it. Change these again only")
         lines.append("with a kind of evidence the rejection below did not consider, named in `new_evidence`.")
         for u, why in closed.items():
             lines.append(f"- {u}: {why}")
@@ -156,7 +164,11 @@ def render_archive(rows: list[dict], parent: str = "root") -> str:
     lines.append("## All candidates")
     for r in rows:
         gates = "; ".join(f"{g['gate']}={'pass' if g['passed'] else 'FAIL'} ({g['detail']})" for g in r.get("gates", []))
-        lines.append(f"- {r['id']} parent={r.get('parent')} change={json.dumps(r.get('candidate'))} status={r.get('status')}")
+        c = dict(r.get("candidate") or {})
+        if c.get("diff"):
+            from evolve.evolver.surface import changed_files
+            c["diff"] = f"<{len(c['diff'])} chars touching {changed_files(c['diff'])}>"
+        lines.append(f"- {r['id']} parent={r.get('parent')} change={json.dumps(c)} status={r.get('status')}")
         lines.append(f"  hypothesis: {r.get('hypothesis', '')}")
         if gates:
             lines.append(f"  gates: {gates}")
@@ -206,6 +218,120 @@ firms up: a turn that runs out of time with a finished patch and no proposal.jso
 Write the object with writeFile to proposal.json and nothing else in that file. Then reply with one line."""
 
 
+PROPOSER_TASK_OPEN = """You are philont, improving your own code. Your workspace holds:
+  priors.md     what earlier controlled experiments already measured — read it first
+  evidence.md   how the current version did on the evolve pool: which kinds of failure dominate, then a digest of
+                every failed task (failed checks, key log lines, and where the same task passed elsewhere, that run)
+  archive.md    candidates already tried and why each was rejected, and findings
+  surface.json  the rules: `open.roots` is what you may change, `never` what you may not, `max_changed_lines` the
+                size cap; existing tests may gain cases, but changing or removing their lines needs `test_changes`
+  repo/         a full working copy of the current version (git-tracked; your edits there ARE the candidate)
+  check.sh      `./check.sh [server test files]`: rebuilds the packages you touched, type-checks the server, runs
+                the given tests (e.g. ./check.sh tests/plan_loop_rules.test.ts) and prints failing tests
+  test_all.sh   every test suite your change can affect; the build gate runs exactly this
+  try_tasks.sh  `./try_tasks.sh start <task_id> ...` runs up to 5 evolve-pool tasks on repo/ as it is now (at most 3
+                runs per proposal; poll with `./try_tasks.sh status <job>`); returns pass/fail, failed checks and
+                key log lines per task
+
+Work like a developer:
+1. Read priors.md, evidence.md and archive.md. Start from the failure class that covers the MOST failed tasks and find
+   the mechanism in the logs and in repo/ (grep, read the code paths those log lines come from).
+2. Write proposal.json EARLY (as soon as you have the hypothesis and the support tasks) and overwrite it as you go: a
+   turn that ends with a finished patch and no proposal.json is lost.
+3. Edit files under repo/ (the `patch` tool: {{"path", "mode": "replace", "oldText", "newText"}}, oldText unique).
+   Several files are fine when the mechanism needs them. Keep it as small as the mechanism allows.
+4. Run ./check.sh with the tests nearest your change while you work, and ./test_all.sh before you finish. A patch
+   that fails test_all.sh is rejected without evaluation. If a test fails because it pins the very behaviour you are
+   changing, decide whether that test protects correctness (then change your approach) or only the old
+   implementation (then edit it and name it in test_changes with the reason).
+5. Before you finish, run ./try_tasks.sh on two or three of your support tasks: confirm in the returned key log
+   lines that your changed code path actually runs on them and changes what happens. A patch whose code never
+   runs on the failures it cites will be rejected by the review; one that runs but changes nothing is wasted.
+   Say what the try runs showed in "tried" in proposal.json.
+6. Add a test for the new behaviour when you can.
+
+proposal.json (write it with writeFile; nothing else in that file):
+  {{"kind": "patch",
+    "hypothesis": "<the failure pattern and the mechanism, 2-4 sentences>",
+    "predicted": "<which kind of task should flip from fail to pass, and what could get worse>",
+    "support_tasks": ["<task_id>", ...],        (at least two failed tasks whose logs show the mechanism)
+    "protocol": "fresh" | "learn-freeze",        (learn-freeze only when the change acts through learned memory)
+    "test_changes": "<only if you changed or removed lines of existing tests: which test and why>",
+    "tried": "<what ./try_tasks.sh showed: which tasks, whether the changed path ran, pass/fail before -> after>",
+    "new_evidence": "<only when your change overlaps files of a rejected candidate: what this shows that the
+                     rejection did not consider>"}}
+If nothing you could change in repo/ within the rules addresses the dominant failure, write
+  {{"kind": "none", "hypothesis": "...", "needs": "<what would have to change and where>", "support_tasks": [...]}}
+That is a valued result. Never stretch a change whose mechanism the logs do not show. Then reply with one line."""
+
+
+CHECK_SH = r"""#!/bin/sh
+# ./check.sh [server test files ...]  rebuild touched agent-* packages, type-check the server, run the given tests.
+cd "$(dirname "$0")/repo" || exit 1
+for p in $(git diff --name-only HEAD; git ls-files --others --exclude-standard) ; do echo "$p"; done | cut -d/ -f1 | sort -u | grep '^agent-' | while read pkg; do
+  (cd "$pkg" && npm run -s build) || { echo "BUILD FAILED: $pkg"; exit 1; }
+done || exit 1
+cd server || exit 1
+npx tsc --noEmit -p . || { echo "TYPE CHECK FAILED"; exit 1; }
+echo "type check ok"
+[ $# -gt 0 ] || exit 0
+npx tsx --test --import ./tests/test-env.ts --test-timeout=30000 "$@" > /tmp/check.out 2>&1; rc=$?
+grep -E "^not ok|^# (tests|pass|fail)" /tmp/check.out; grep -A12 "^not ok" /tmp/check.out | grep -E "error:|location:" | head -20
+exit $rc
+"""
+
+TEST_ALL_SH = r"""#!/bin/sh
+# ./test_all.sh  every suite the build gate runs: each touched agent-* package's tests, then the server's.
+cd "$(dirname "$0")/repo" || exit 1
+rc=0
+for pkg in $( (git diff --name-only HEAD; git ls-files --others --exclude-standard) | cut -d/ -f1 | sort -u | grep '^agent-'); do
+  echo "== $pkg"; (cd "$pkg" && npm run -s build && npm test > /tmp/t.out 2>&1); r=$?
+  grep -E "^not ok|^# (tests|pass|fail)" /tmp/t.out; [ $r -eq 0 ] || rc=1
+done
+echo "== server"
+(cd server && npx tsc --noEmit -p . && npm test > /tmp/t.out 2>&1); r=$?
+grep -E "^not ok|^# (tests|pass|fail)" /tmp/t.out; grep -A12 "^not ok" /tmp/t.out | grep -E "error:|location:" | head -20
+[ $r -eq 0 ] || rc=1
+[ $rc -eq 0 ] && echo "ALL GREEN" || echo "FAILED"
+exit $rc
+"""
+
+
+def open_phase(surface: dict) -> bool:
+    return int(surface.get("phase", 1)) >= int(surface.get("open", {}).get("enabled_from_phase", 99))
+
+
+def _git(repo: str, *args: str, check: bool = True) -> str:
+    p = subprocess.run(["git", "-c", "safe.directory=*", "-c", "user.name=evolver", "-c", "user.email=evolver@local", "-C", repo, *args],
+                       capture_output=True, text=True, check=check)
+    return p.stdout
+
+
+def write_repo(ws: str, parent_dir: str) -> str:
+    """A full working copy of the parent with a baseline commit, so the candidate is exactly `git diff HEAD`."""
+    repo = os.path.join(ws, "repo")
+    subprocess.run(["cp", "-a", parent_dir, repo], check=True)
+    if not os.path.isdir(os.path.join(repo, ".git")):
+        _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "--allow-empty", "--no-verify", "-m", "evolver: parent baseline")
+    for name, body in (("check.sh", CHECK_SH), ("test_all.sh", TEST_ALL_SH)):
+        path = os.path.join(ws, name)
+        with open(path, "w") as f:
+            f.write(body)
+        os.chmod(path, 0o755)
+    return repo
+
+
+def repo_diff(ws: str) -> str:
+    """The candidate: every change under ws/repo against the parent baseline, new files included."""
+    repo = os.path.join(ws, "repo")
+    if not os.path.isdir(repo):
+        return ""
+    _git(repo, "add", "-A")
+    return _git(repo, "diff", "--cached", "--binary", "--no-color", "HEAD")
+
+
 def module_units(surface: dict) -> list[dict]:
     m = surface.get("modules", {})
     return m.get("units", []) if int(surface.get("phase", 1)) >= int(m.get("enabled_from_phase", 99)) else []
@@ -214,7 +340,9 @@ def module_units(surface: dict) -> list[dict]:
 def write_bundle(ws: str, surface: dict, parent_overrides: dict[str, str], summary: dict, digest: list[dict],
                  archive_rows: list[dict], timeout: int, parent_dir: str | None = None, parent_id: str = "root") -> None:
     os.makedirs(ws, exist_ok=True)
-    if parent_dir:
+    if parent_dir and open_phase(surface):
+        write_repo(ws, parent_dir)
+    elif parent_dir:
         for u in module_units(surface):
             src = os.path.join(parent_dir, u["path"])
             for top in ("modules", "candidate"):
@@ -236,20 +364,36 @@ def write_bundle(ws: str, surface: dict, parent_overrides: dict[str, str], summa
 PROPOSER_TURN_SEC = 3600
 
 
-def run_proposer(philont_dir: str, env_file: str, ws: str, out_dir: str, phase: int, timeout: int = PROPOSER_TURN_SEC) -> str:
-    """Run philont headless in the bundle workspace; return the proposal.json text ('' when none was written)."""
+def run_proposer(philont_dir: str, env_file: str, ws: str, out_dir: str, phase: int, timeout: int = PROPOSER_TURN_SEC,
+                 task: str | None = None) -> str:
+    """Run philont headless in the bundle workspace; return the proposal.json text ('' when none was written).
+    Where possible (root, util-linux) it runs in the sandbox: it sees only out_dir (rw) and the parent checkout (ro)."""
     server = os.path.join(philont_dir, "server")
     home = os.path.join(out_dir, "home")
     os.makedirs(home, exist_ok=True)
-    env = {**os.environ, "HOME": home, "USERPROFILE": home, "PHILONT_HOME": home, "PHILONT_ROOT": home,
-           "PHILONT_AUTONOMOUS": "0", "TELEGRAM_ENABLED": "0", "WECHAT_ENABLED": "0", "PHILONT_MCP_BROWSER": "0",
-           "PHILONT_ENV_FILE": os.path.abspath(env_file), "PHILONT_TURN_HARD_DEADLINE_MS": str(timeout * 1000)}
+    # A private copy of the model env file: the original may be unreadable to the sandbox user.
+    env_copy = os.path.join(out_dir, ".proposer.env")
+    shutil.copyfile(env_file, env_copy)
+    os.chmod(env_copy, 0o600)
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": home, "USERPROFILE": home,
+           "PHILONT_HOME": home, "PHILONT_ROOT": home, "PHILONT_AUTONOMOUS": "0", "TELEGRAM_ENABLED": "0",
+           "WECHAT_ENABLED": "0", "PHILONT_MCP_BROWSER": "0", "PHILONT_ENV_FILE": env_copy,
+           "PHILONT_TURN_HARD_DEADLINE_MS": str(timeout * 1000), "npm_config_cache": os.path.join(home, ".npm")}
     cmd = ["node", os.path.join(server, "node_modules", "tsx", "dist", "cli.mjs"), os.path.join(server, "src", "headless.ts"),
-           "--task", PROPOSER_TASK.format(phase=phase), "--workspace", ws, "--output", out_dir,
+           "--task", task or PROPOSER_TASK.format(phase=phase), "--workspace", ws, "--output", out_dir,
            "--timeout", str(timeout), "--memory-db", os.path.join(out_dir, "memory.sqlite"), "--preamble", "none"]
-    p = subprocess.run(cmd, env=env, cwd=server, capture_output=True, text=True, timeout=timeout + 600)
+    if sandbox.available():
+        sandbox.chown_tree(out_dir)
+        argv, cwd, penv = sandbox.wrap(cmd, env, rw=[out_dir], ro=[philont_dir], cwd=server), None, None
+    else:
+        argv, cwd, penv = cmd, server, env
+    p = subprocess.run(argv, env=penv, cwd=cwd, capture_output=True, text=True, timeout=timeout + 600)
     with open(os.path.join(out_dir, "stdout.log"), "w") as f:
         f.write(p.stdout[-40000:] + "\n" + p.stderr[-10000:])
+    try:
+        os.remove(env_copy)
+    except FileNotFoundError:
+        pass
     path = os.path.join(ws, "proposal.json")
     if not os.path.exists(path):
         return ""

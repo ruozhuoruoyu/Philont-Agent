@@ -1,7 +1,7 @@
 {
  "version": 1,
- "phase": 2,
- "_comment": "The evolvable surface (docs/design/rsi_harness_evolution.md §3.2). A candidate may change ONE unit listed here and nothing else; the selector's first gate rejects any patch touching a path outside the units enabled for the current phase, or anything under `never`. Every env name and range below was checked against the source on 2026-12-01.",
+ "phase": 3,
+ "_comment": "The evolvable surface (docs/design/rsi_harness_evolution.md §3.2). A candidate may change ONE unit listed here and nothing else; the selector's first gate rejects any patch touching a path outside the units enabled for the current phase, or anything under `never`. Every env name and range below was checked against the source on 2026-12-01. Phase 3 adds `open`: whole-repo patches minus `never`.",
  "params": [
   {
    "id": "tool_loop_max",
@@ -246,13 +246,42 @@
   "server/src/providers/**",
   "server/src/push/**",
   "server/src/channels/**",
-  "server/tests/**",
-  "agent-*/tests/**",
-  "**/*.test.ts",
   ".github/**",
   "package.json",
   "**/package.json",
-  "**/package-lock.json"
+  "**/package-lock.json",
+  "server/tests/test-env.ts",
+  "server/src/owner_verdict.ts",
+  "**/tsconfig.json",
+  "server/src/auth-continuation.ts",
+  "server/src/auth_intent.ts",
+  "server/src/research_grant.ts",
+  "server/src/pending_decisions.ts"
  ],
- "_protocol": "protocol `fresh`: evaluated with a new memory store per task (the leaderboard protocol). `learn-freeze`: the unit only acts through what memory holds, so it is evaluated by learning online over the evolve pool and freezing that memory onto every sealed task (exp 117 / exp 137 arm B); under `fresh` such a unit would show no effect by construction."
+ "_protocol": "protocol `fresh`: evaluated with a new memory store per task (the leaderboard protocol). `learn-freeze`: the unit only acts through what memory holds, so it is evaluated by learning online over the evolve pool and freezing that memory onto every sealed task (exp 117 / exp 137 arm B); under `fresh` such a unit would show no effect by construction.",
+ "open": {
+  "enabled_from_phase": 3,
+  "_comment": "From phase 3 (2026-12-03, docs/design/rsi_self_iteration.md §4.1) a candidate may patch any file under these roots, several at once, within max_changed_lines, unless it matches `never`. Existing tests may gain cases; removing or changing their lines needs each test named in the proposal's test_changes and a ruling by the review; deleting a test file is rejected. A patch whose added or removed lines mention a tool's `capability` (the class the approval policy keys on) is rejected: permission behaviour is the owner's, not the evolver's.",
+  "roots": [
+   "server/src/**",
+   "agent-memory/src/**",
+   "agent-tools/src/**",
+   "agent-plugins/src/**",
+   "agent-mcp/src/**",
+   "server/tests/**",
+   "agent-memory/tests/**",
+   "agent-tools/tests/**",
+   "agent-plugins/tests/**",
+   "agent-mcp/tests/**"
+  ],
+  "test_paths": [
+   "server/tests/**",
+   "agent-*/tests/**",
+   "**/*.test.ts"
+  ],
+  "max_changed_lines": 400,
+  "forbidden_line_patterns": [
+   "\\bcapability\\b"
+  ]
+ }
 }

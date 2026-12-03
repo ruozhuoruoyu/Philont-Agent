@@ -6,7 +6,8 @@ service only through the `aw` CLI, which never sends a token, so the checker is 
 task — the agent under evaluation gets no oracle (the production condition). Ported from the philosophers
 exp 116 adapter, with the oracle gate added.
 
-Usage: $APPWORLD_PY aw_server.py <socket_path> <token>      (cwd must be APPWORLD_ROOT)
+Usage: AW_SERVER_TOKEN=<token> $APPWORLD_PY aw_server.py <socket_path>      (cwd must be APPWORLD_ROOT)
+The token comes from the environment, never argv: argv is readable by any process through `ps`.
 """
 import json
 import os
@@ -16,12 +17,17 @@ import traceback
 
 from appworld import AppWorld
 
-sock_path, token = sys.argv[1], sys.argv[2]
+sock_path = sys.argv[1]
+token = os.environ.get("AW_SERVER_TOKEN") or (sys.argv[2] if len(sys.argv) > 2 else "")
+if not token:
+    sys.exit("AW_SERVER_TOKEN is not set")
 if os.path.exists(sock_path):
     os.remove(sock_path)
 srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 srv.bind(sock_path)
-os.chmod(sock_path, 0o600)
+# The agent runs as an unprivileged user in a sandbox where only this socket's private directory is mounted;
+# privileged ops still need the token, which never enters the sandbox.
+os.chmod(sock_path, 0o666)
 srv.listen(8)
 world = None
 state = {"task_id": None, "execs": 0, "hist": [], "instruction": "", "supervisor": {}}

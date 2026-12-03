@@ -182,11 +182,18 @@ def cmd_run(a) -> None:
         return
     procs = []
     for seed in range(a.seeds):
-        ids = list(pool["task_ids"])
-        random.Random(1000 + seed).shuffle(ids)  # spread load; with fresh memory the order does not change outcomes
-        per = -(-len(ids) // a.slices)
+        if a.limit:
+            # Sequential evaluation: the first `limit` tasks in pool order, task i always in slice i % slices, so a
+            # later, larger limit resumes each slice instead of re-running tasks that moved to another slice.
+            head = list(pool["task_ids"])[: a.limit]
+            slices_ids = [[t for i, t in enumerate(head) if i % a.slices == s] for s in range(a.slices)]
+        else:
+            ids = list(pool["task_ids"])
+            random.Random(1000 + seed).shuffle(ids)  # spread load; with fresh memory the order does not change outcomes
+            per = -(-len(ids) // a.slices)
+            slices_ids = [ids[s * per:(s + 1) * per] for s in range(a.slices)]
         for s in range(a.slices):
-            chunk = ids[s * per:(s + 1) * per]
+            chunk = slices_ids[s]
             if not chunk:
                 continue
             sdir = os.path.join(base, f"seed{seed}", f"slice{s}")
@@ -204,7 +211,7 @@ def cmd_run(a) -> None:
     summaries = []
     for seed in range(a.seeds):
         rows = load_rows(os.path.join(base, f"seed{seed}"))
-        s = summarize(rows, len(pool["task_ids"]))
+        s = summarize(rows, min(a.limit or len(pool["task_ids"]), len(pool["task_ids"])))
         with open(os.path.join(base, f"seed{seed}", "summary.json"), "w") as f:
             json.dump(s, f)
         summaries.append(s)
@@ -234,6 +241,14 @@ def cmd_compare(a) -> None:
     c_cost = mean([statistics.mean([r["sec"] for r in s.values()]) for s in children if s])
     p_fc = mean([stats.false_completion_rate(s) for s in parents])
     c_fc = mean([stats.false_completion_rate(s) for s in children])
+    if a.sequential:
+        done = min(len(c) for c in children) if children else 0
+        final = a.final or done >= len(pool["task_ids"])
+        sd = stats.decide_sequential(parents, children, list(pool["task_ids"]), band, final=final)
+        # Aggregates only: counts and rates, never task ids.
+        print(json.dumps({"state": sd.state, "accept": sd.state == "accept", "reasons": sd.reasons, "band_pts": band,
+                          "tasks_done": done, "pool_size": len(pool["task_ids"])}, ensure_ascii=False))
+        return
     d = stats.decide(pairs, band, parent_cost=p_cost, child_cost=c_cost,
                      parent_false_completion=p_fc, child_false_completion=c_fc)
     # Aggregates only: the reasons are counts and rates, never task ids.
@@ -255,10 +270,13 @@ def main() -> None:
     r.add_argument("--learn-pool", help="learn-freeze: the open pool to learn on (the evolve pool)")
     r.add_argument("--phase", default="all", choices=["all", "learn", "test"], help="learn-freeze: run one phase only")
     r.add_argument("--timeout", type=int, default=1200)
+    r.add_argument("--limit", type=int, default=0, help="run only the first N pool tasks (sequential evaluation; resumable)")
     c = sub.add_parser("compare")
     c.add_argument("--pool", required=True)
     c.add_argument("--parent", required=True)
     c.add_argument("--child", required=True)
+    c.add_argument("--sequential", action="store_true", help="per-task SPRT with the non-compensatory checks (stats.decide_sequential)")
+    c.add_argument("--final", action="store_true", help="sequential: no more tasks will be run")
     g = c.add_mutually_exclusive_group(required=True)
     g.add_argument("--band", type=float)
     g.add_argument("--band-from")

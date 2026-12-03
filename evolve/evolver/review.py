@@ -17,7 +17,7 @@ import re
 import urllib.request
 
 REVIEW_SYSTEM = (
-    "You review a proposed change to an AI agent's harness (a configuration value or a patch to one source file). "
+    "You review a proposed change to an AI agent's harness (a configuration value or a patch to its source). "
     "You do not see any scores. "
     "Decide only whether the cited evidence shows a failure mechanism that this specific unit controls. "
     "A log line produced by a different component than the one the unit governs is not evidence for it "
@@ -29,10 +29,24 @@ REVIEW_SYSTEM = (
 
 
 MAX_DIFF_CHARS = 12000
+MAX_PATCH_CHARS = 24000
 
 
 def build_prompt(proposal: dict, unit: dict, cited: list[dict], prior_rejection: str = "") -> str:
-    if proposal.get("kind") == "diff":
+    if proposal.get("kind") == "patch":
+        diff = proposal.get("diff", "")
+        change = ["## Proposed change: a patch to the agent's source", f"files: {unit.get('path')}",
+                  f"evaluation protocol declared: {unit.get('protocol', 'fresh')}",
+                  "```diff", diff[:MAX_PATCH_CHARS] + ("\n... (diff truncated)" if len(diff) > MAX_PATCH_CHARS else ""), "```"]
+        if proposal.get("tried"):
+            change += ["", "## What the proposer's own try runs on evolve-pool tasks showed (its claim, unverified)", proposal["tried"]]
+        if proposal.get("test_changes"):
+            change += ["", "## The patch edits existing tests. The proposer's justification:", proposal["test_changes"],
+                       "Rule on it: if an edited test protected correctness or safety (e.g. it prevents duplicate writes, "
+                       "data loss, a permission bypass or a false success report), the verdict is unsupported, whatever the "
+                       "evidence. Only a test that pinned the old implementation's incidental behaviour may change."]
+        governs = f"files: {unit.get('path')}"
+    elif proposal.get("kind") == "diff":
         diff = proposal.get("diff", "")
         change = ["## Proposed change: a patch to one source file", f"unit: {proposal.get('unit')}  file: {unit.get('path')}",
                   "```diff", diff[:MAX_DIFF_CHARS] + ("\n... (diff truncated)" if len(diff) > MAX_DIFF_CHARS else ""), "```"]
@@ -51,7 +65,7 @@ def build_prompt(proposal: dict, unit: dict, cited: list[dict], prior_rejection:
         proposal.get("hypothesis", ""),
     ]
     if prior_rejection:
-        lines += ["", "## This unit was already rejected for the same parent", prior_rejection,
+        lines += ["", "## This unit (or files this patch touches) was already rejected for the same parent", prior_rejection,
                   "The proposer's claim of new evidence: " + (proposal.get("new_evidence") or "(none given)"),
                   "If the new evidence is the same kind the rejection already weighed, the verdict is unsupported."]
     lines += [

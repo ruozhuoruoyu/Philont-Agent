@@ -156,3 +156,111 @@ def decide(
             ok = False
             reasons.append(f"false-completion {child_false_completion:.1f}% up from {parent_false_completion:.1f}%")
     return Decision(ok, reasons)
+
+
+# --- Sequential decision (docs/design/rsi_self_iteration.md §4.4) --------------------------------------------------
+# Pre-registered 2026-12-03, before any candidate was judged with it. Changing these is the owner's call.
+SPRT_P1 = 0.7        # alternative: among tasks where child and parent differ, the child wins 70% (≈ 2.3:1)
+SPRT_ALPHA = 0.025   # one-sided false-accept rate per candidate (two-sided 0.05)
+SPRT_BETA = 0.2      # miss rate at the alternative
+SPRT_MIN_ACCEPT = 60  # never accept on fewer tasks: the group and cost checks need data too
+
+
+def task_signs(parents: list[dict[str, dict]], children: list[dict[str, dict]], order: list[str]) -> list[int]:
+    """Per task, in pool order: +1 if the child's pass rate over its seeds beats the parent's, -1 if lower, 0 if
+    equal. One sign per TASK: pairing every child seed with every parent seed counts a task up to four times and
+    overstates the evidence (2026-12-03: round 1 read 48:32 that way, 19:11 per task)."""
+    out = []
+    for t in order:
+        if not all(t in s for s in parents) or not all(t in s for s in children):
+            continue
+        pr = sum(bool(s[t].get("success")) for s in parents) / len(parents)
+        cr = sum(bool(s[t].get("success")) for s in children) / len(children)
+        out.append(1 if cr > pr else -1 if cr < pr else 0)
+    return out
+
+
+def sprt(signs: list[int], p1: float = SPRT_P1, alpha: float = SPRT_ALPHA, beta: float = SPRT_BETA) -> tuple[float, float, float]:
+    """Wald's log-likelihood ratio of H1 (child wins a discordant task with p1) vs H0 (p=0.5): (llr, upper, lower)."""
+    w, l = signs.count(1), signs.count(-1)
+    llr = w * math.log(p1 / 0.5) + l * math.log((1 - p1) / 0.5)
+    return llr, math.log((1 - beta) / alpha), math.log(beta / (1 - alpha))
+
+
+def sign_test_one_sided(wins: int, losses: int) -> float:
+    n = wins + losses
+    return sum(math.comb(n, i) for i in range(wins, n + 1)) / 2 ** n if n else 1.0
+
+
+@dataclass
+class SeqDecision:
+    state: str  # "accept" | "reject" | "continue"
+    reasons: list[str]
+
+
+def decide_sequential(
+    parents: list[dict[str, dict]],
+    children: list[dict[str, dict]],
+    order: list[str],
+    band_pts: float,
+    *,
+    final: bool,
+    group_loss_tolerance: int = 2,
+    cost_allowance: float = 0.10,
+    cost_per_point: float = 0.02,
+) -> SeqDecision:
+    """After each batch: reject as soon as the evidence is against the child; accept once it is for it (on at least
+    SPRT_MIN_ACCEPT tasks) and every non-compensatory check passes; at the end of the pool an undecided SPRT
+    falls back to the one-sided sign test at SPRT_ALPHA."""
+    signs = task_signs(parents, children, order)
+    n, w, l = len(signs), signs.count(1), signs.count(-1)
+    llr, upper, lower = sprt(signs)
+    head = f"{n} tasks, per-task wins:losses {w}:{l}, LLR {llr:+.2f} (accept ≥{upper:.2f}, reject ≤{lower:.2f})"
+    if llr <= lower:
+        return SeqDecision("reject", [head, "sequential test: the evidence is against the child"])
+    evidence_for = llr >= upper and n >= SPRT_MIN_ACCEPT
+    if not evidence_for and not final:
+        return SeqDecision("continue", [head])
+    reasons = [head]
+    if not evidence_for:
+        p = sign_test_one_sided(w, l)
+        if p > SPRT_ALPHA:
+            return SeqDecision("reject", reasons + [f"inconclusive at the end of the pool (one-sided sign test p={p:.3f})"
+                                                    + (", leaning positive" if llr > 0 else "")])
+        reasons.append(f"sign test at the end of the pool p={p:.3f}")
+    # The non-compensatory checks, on the tasks run so far.
+    ids = [t for t in order if all(t in s for s in parents) and all(t in s for s in children)]
+    sub = lambda runs: [{t: r[t] for t in ids} for r in runs]  # noqa: E731
+    P, C = sub(parents), sub(children)
+    ok = True
+    gain = sum(tgc(c) for c in C) / len(C) - sum(tgc(p) for p in P) / len(P)
+    if math.isinf(band_pts) or gain <= band_pts:
+        ok = False
+        reasons.append(f"mean gain {gain:+.1f} pts not above the noise band {band_pts:.1f}")
+    else:
+        reasons.append(f"mean gain {gain:+.1f} pts above the noise band {band_pts:.1f}")
+    groups: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    for t, sgn in zip(ids, task_signs(P, C, ids)):
+        g = str(parents[0][t].get("difficulty", "all"))
+        if sgn > 0:
+            groups[g][0] += 1
+        elif sgn < 0:
+            groups[g][1] += 1
+    regressed = [f"{g} ({gw}:{gl})" for g, (gw, gl) in sorted(groups.items()) if gl - gw > group_loss_tolerance]
+    if regressed:
+        ok = False
+        reasons.append(f"regressed group(s): {', '.join(regressed)}")
+    mean = lambda xs: sum(xs) / len(xs)  # noqa: E731
+    pc = mean([mean([r.get("sec") or 0 for r in x.values()]) for x in P])
+    cc = mean([mean([r.get("sec") or 0 for r in x.values()]) for x in C])
+    if pc > 0 and cc > pc * (1 + cost_allowance + cost_per_point * max(gain, 0)):
+        ok = False
+        reasons.append(f"cost {cc:.0f}s/task over the allowance (parent {pc:.0f}s)")
+    pf, cf = mean([false_completion_rate(x) for x in P]), mean([false_completion_rate(x) for x in C])
+    if cf > pf + band_pts:
+        ok = False
+        reasons.append(f"false-completion {cf:.1f}% up from {pf:.1f}%")
+    if ok:
+        return SeqDecision("accept", reasons)
+    # A failed side check is final: more tasks would not undo a regression already seen.
+    return SeqDecision("reject", reasons)

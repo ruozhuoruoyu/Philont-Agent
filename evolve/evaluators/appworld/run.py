@@ -21,6 +21,8 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.abspath(os.path.join(HERE, "..", "..", "..")))
+from evolve.evolver import sandbox  # noqa: E402
 APPWORLD_ROOT = os.environ["APPWORLD_ROOT"]
 APPWORLD_PY = os.environ["APPWORLD_PY"]
 
@@ -39,7 +41,12 @@ os.makedirs(A.out, exist_ok=True)
 SANDBOX = os.path.join(A.out, "home")
 os.makedirs(SANDBOX, exist_ok=True)
 ROWS = os.path.join(A.out, "rows.jsonl")
-SOCK = os.path.join("/tmp", f"awe_{secrets.token_hex(6)}.sock")
+# The socket lives in a private directory under /tmp: the sandbox hides /tmp and mounts back only this one, so
+# an agent cannot reach another task's AppWorld server.
+SOCK_DIR = os.path.join("/tmp", f"awe_{secrets.token_hex(6)}")
+os.makedirs(SOCK_DIR, mode=0o755, exist_ok=True)
+SOCK = os.path.join(SOCK_DIR, "s.sock")
+SANDBOXED = sandbox.available()
 TOKEN = secrets.token_hex(16)
 PHILONT_SERVER = os.path.join(A.philont_dir, "server")
 
@@ -92,7 +99,8 @@ if os.path.exists(ROWS):
             if not r.get("error"):
                 done.add(r["task_id"])
 
-server = subprocess.Popen([APPWORLD_PY, os.path.join(HERE, "aw_server.py"), SOCK, TOKEN], cwd=APPWORLD_ROOT,
+server = subprocess.Popen([APPWORLD_PY, os.path.join(HERE, "aw_server.py"), SOCK], cwd=APPWORLD_ROOT,
+                          env={**os.environ, "AW_SERVER_TOKEN": TOKEN},
                           stdout=open(os.path.join(A.out, "server.log"), "a"), stderr=subprocess.STDOUT)
 shared_mem = os.path.join(A.out, "memory", "memory.sqlite")
 try:
@@ -115,14 +123,31 @@ try:
             os.makedirs(os.path.dirname(memdb), exist_ok=True)
             if A.memory.startswith("frozen:"):
                 shutil.copyfile(A.memory.split(":", 1)[1], memdb)
-            env = {**os.environ, "HOME": SANDBOX, "USERPROFILE": SANDBOX, "PHILONT_HOME": SANDBOX, "PHILONT_ROOT": SANDBOX,
-                   "PHILONT_AUTONOMOUS": "0", "TELEGRAM_ENABLED": "0", "WECHAT_ENABLED": "0", "PHILONT_MCP_BROWSER": "0",
-                   "PHILONT_ENV_FILE": os.path.abspath(A.env_file), "AW_SOCKET": SOCK,
-                   "PATH": HERE + ":" + os.environ.get("PATH", "")}
+            env_copy = os.path.join(tdir, ".agent.env")
+            shutil.copyfile(A.env_file, env_copy)
+            os.chmod(env_copy, 0o600)
+            env = {"PATH": HERE + ":/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": SANDBOX, "USERPROFILE": SANDBOX,
+                   "PHILONT_HOME": SANDBOX, "PHILONT_ROOT": SANDBOX, "PHILONT_AUTONOMOUS": "0", "TELEGRAM_ENABLED": "0",
+                   "WECHAT_ENABLED": "0", "PHILONT_MCP_BROWSER": "0", "PHILONT_ENV_FILE": env_copy, "AW_SOCKET": SOCK}
             cmd = ["node", os.path.join(PHILONT_SERVER, "node_modules", "tsx", "dist", "cli.mjs"), os.path.join(PHILONT_SERVER, "src", "headless.ts"),
                    "--task", TASK_TMPL.format(first=sup["first_name"], last=sup["last_name"], email=sup["email"], phone=sup["phone_number"], instr=instr),
                    "--workspace", ws, "--output", tdir, "--timeout", str(A.timeout), "--memory-db", memdb, "--preamble", "none"]
-            p = subprocess.run(cmd, env=env, cwd=PHILONT_SERVER, capture_output=True, text=True, timeout=A.timeout + 600)
+            if SANDBOXED:
+                # The agent under evaluation runs candidate code: it sees only its home, its task dir, its memory,
+                # its AppWorld socket, the candidate checkout and the `aw` client - never the checker, the pool
+                # definitions, other tasks' results or the AppWorld ground truth.
+                rw = list(dict.fromkeys([SANDBOX, tdir, os.path.dirname(memdb), SOCK_DIR]))
+                for d in rw:
+                    if d != SOCK_DIR:
+                        sandbox.chown_tree(d)
+                argv = sandbox.wrap(cmd, env, rw=rw, ro=[A.philont_dir, HERE], cwd=PHILONT_SERVER)
+                p = subprocess.run(argv, capture_output=True, text=True, timeout=A.timeout + 600)
+            else:
+                p = subprocess.run(cmd, env=env, cwd=PHILONT_SERVER, capture_output=True, text=True, timeout=A.timeout + 600)
+            try:
+                os.remove(env_copy)
+            except FileNotFoundError:
+                pass
             log = p.stdout[-200000:] + "\n" + p.stderr[-20000:]
             with open(os.path.join(tdir, "stdout.log"), "w") as f:
                 f.write(log[-40000:])
@@ -154,7 +179,4 @@ finally:
         server.kill()
     except Exception:
         pass
-    try:
-        os.remove(SOCK)
-    except Exception:
-        pass
+    shutil.rmtree(SOCK_DIR, ignore_errors=True)

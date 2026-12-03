@@ -62,7 +62,7 @@ class SurfaceGate(unittest.TestCase):
         c = {"kind": "diff", "unit": "format_recovery", "diff": diff_for("server/src/format_recovery.ts")}
         self.assertFalse(check_candidate(c, {**self.s, "phase": 1}).ok)  # modules open at phase 2
         self.assertTrue(check_candidate(c, {**self.s, "phase": 2}).ok)
-        self.assertEqual(self.s["phase"], 2)  # opened 2026-12-02 (owner: "停，改")
+        self.assertEqual(self.s["phase"], 3)  # modules 2026-12-02 (owner: "停，改"); open patches 2026-12-03 (owner: "开始")
 
     def test_a_diff_may_touch_only_its_own_unit_and_never_the_never_list(self):
         s2 = {**self.s, "phase": 2}
@@ -75,6 +75,33 @@ class SurfaceGate(unittest.TestCase):
         test_edit = {"kind": "diff", "unit": "format_recovery", "diff": diff_for("server/tests/format_recovery.test.ts")}
         self.assertFalse(check_candidate(test_edit, s2).ok)
 
+    def test_open_patch_rules(self):
+        from evolve.evolver.surface import check_open_patch, packages_of
+        s3 = self.s
+        multi = diff_for("server/src/format_recovery.ts", "agent-memory/src/reflection.ts")
+        v = check_candidate({"kind": "patch", "diff": multi}, s3)
+        self.assertTrue(v.ok, v.reason)
+        self.assertFalse(check_candidate({"kind": "patch", "diff": multi}, {**s3, "phase": 2}).ok)
+        self.assertIn("never", check_candidate({"kind": "patch", "diff": diff_for("server/src/x.ts", "evolve/evolver/stats.py")}, s3).reason)
+        self.assertIn("outside the open roots", check_candidate({"kind": "patch", "diff": diff_for("web-ui/src/a.ts")}, s3).reason)
+        big = "diff --git a/server/src/a.ts b/server/src/a.ts\n--- a/server/src/a.ts\n+++ b/server/src/a.ts\n" + "+x\n" * 401
+        self.assertIn("cap", check_candidate({"kind": "patch", "diff": big}, s3).reason)
+        perm = "diff --git a/agent-tools/src/runtime/shell.ts b/agent-tools/src/runtime/shell.ts\n--- a/agent-tools/src/runtime/shell.ts\n+++ b/agent-tools/src/runtime/shell.ts\n-  capability: 'execute',\n+  capability: 'read',\n"
+        self.assertIn("permission", check_candidate({"kind": "patch", "diff": perm}, s3).reason)
+        newtest = "diff --git a/server/tests/n.test.ts b/server/tests/n.test.ts\nnew file mode 100644\n--- /dev/null\n+++ b/server/tests/n.test.ts\n+test('x', () => {});\n"
+        v = check_candidate({"kind": "patch", "diff": newtest}, s3)
+        self.assertTrue(v.ok, v.reason)
+        self.assertIn("adds tests", v.reason)
+        edit = "diff --git a/server/tests/o.test.ts b/server/tests/o.test.ts\n--- a/server/tests/o.test.ts\n+++ b/server/tests/o.test.ts\n-  assert.equal(skipped, true);\n+  assert.equal(skipped, false);\n"
+        self.assertFalse(check_candidate({"kind": "patch", "diff": edit}, s3).ok)
+        v = check_candidate({"kind": "patch", "diff": edit, "test_changes": "o.test.ts pinned the old skip"}, s3)
+        self.assertTrue(v.ok)
+        self.assertIn("EDITS EXISTING TESTS", v.reason)
+        gone = "diff --git a/server/tests/o.test.ts b/server/tests/o.test.ts\ndeleted file mode 100644\n--- a/server/tests/o.test.ts\n+++ /dev/null\n-x\n"
+        self.assertIn("deletes", check_candidate({"kind": "patch", "diff": gone, "test_changes": "x"}, s3).reason)
+        self.assertEqual(packages_of(["server/src/a.ts", "agent-tools/src/b.ts", "agent-memory/src/c.ts"]),
+                         ["agent-memory", "agent-tools", "server"])
+
     def test_renames_count_both_paths(self):
         d = "diff --git a/server/src/format_recovery.ts b/server/src/other.ts\n"
         self.assertEqual(changed_files(d), ["server/src/format_recovery.ts", "server/src/other.ts"])
@@ -83,7 +110,8 @@ class SurfaceGate(unittest.TestCase):
         never = self.s["never"]
         self.assertTrue(matches_never("package.json", never))
         self.assertTrue(matches_never("server/package.json", never))
-        self.assertTrue(matches_never("server/src/x.test.ts", never))
+        self.assertFalse(matches_never("server/src/x.test.ts", never))  # tests: the open patch's integrity rule
+        self.assertTrue(matches_never("server/src/x.test.ts", self.s["open"]["test_paths"]))
         self.assertTrue(matches_never("evolve/surface.json", never))
         self.assertFalse(matches_never("server/src/format_recovery.ts", never))
 
@@ -190,6 +218,42 @@ class Protocols(unittest.TestCase):
             with open(os.path.join(d, unit["source"]), "w") as f:
                 f.write("process.env.PHILONT_LEARNING_ADMISSION")
             self.assertTrue(code_gate(unit, d)[0])
+
+
+class Sequential(unittest.TestCase):
+    def _runs(self, outcomes):  # outcomes: list of (parent_pass, child_pass) per task, same for both seeds
+        ids = [f"t{i}_1" for i in range(len(outcomes))]
+        P = [{t: {"success": a, "difficulty": 2, "completed": True, "sec": 100} for t, (a, _) in zip(ids, outcomes)} for _ in range(2)]
+        C = [{t: {"success": b, "difficulty": 2, "completed": True, "sec": 100} for t, (_, b) in zip(ids, outcomes)} for _ in range(2)]
+        return P, C, ids
+
+    def test_one_sign_per_task_not_per_seed_pairing(self):
+        P, C, ids = self._runs([(False, True), (True, False), (True, True)])
+        self.assertEqual(stats.task_signs(P, C, ids), [1, -1, 0])
+
+    def test_early_reject_when_the_evidence_is_against(self):
+        P, C, ids = self._runs([(True, False)] * 4 + [(True, True)] * 16)
+        d = stats.decide_sequential(P, C, ids, 2.0, final=False)
+        self.assertEqual(d.state, "reject")
+
+    def test_continue_while_undecided_and_never_accept_below_the_minimum(self):
+        P, C, ids = self._runs([(False, True)] * 8 + [(True, True)] * 12)
+        self.assertEqual(stats.decide_sequential(P, C, ids, 2.0, final=False).state, "continue")  # 20 < SPRT_MIN_ACCEPT
+
+    def test_accept_needs_the_side_checks_too(self):
+        P, C, ids = self._runs([(False, True)] * 12 + [(True, True)] * 50)
+        d = stats.decide_sequential(P, C, ids, 2.0, final=False)
+        self.assertEqual(d.state, "accept", d.reasons)
+        slow = [{t: {**r, "sec": 400} for t, r in c.items()} for c in C]
+        d = stats.decide_sequential(P, slow, ids, 2.0, final=False)
+        self.assertEqual(d.state, "reject")
+        self.assertTrue(any("cost" in r for r in d.reasons))
+
+    def test_end_of_pool_undecided_is_rejected_as_inconclusive(self):
+        P, C, ids = self._runs([(False, True)] * 19 + [(True, False)] * 11 + [(True, True)] * 70)
+        d = stats.decide_sequential(P, C, ids, 2.0, final=True)
+        self.assertEqual(d.state, "reject")
+        self.assertTrue(any("inconclusive" in r and "leaning positive" in r for r in d.reasons))
 
 
 if __name__ == "__main__":
