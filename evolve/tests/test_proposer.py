@@ -316,3 +316,30 @@ class Sandbox(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SurfaceEndpoint(unittest.TestCase):
+    def test_surface_check_reports_the_gate_verdict(self):
+        import tempfile, subprocess, json as _j
+        from evolve.evolver import trybench
+        surf = _j.load(open(os.path.join(os.path.dirname(__file__), "..", "surface.json")))
+        with tempfile.TemporaryDirectory() as ws:
+            repo = os.path.join(ws, "repo", "server", "src")
+            os.makedirs(repo)
+            f = os.path.join(repo, "x.ts")
+            open(f, "w").write("export const a = 1;\n")
+            g = ["git", "-c", "safe.directory=*", "-C", os.path.join(ws, "repo")]
+            subprocess.run(g + ["init", "-q"], check=True)
+            subprocess.run(g + ["add", "-A"], check=True)
+            subprocess.run(g + ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "b"], check=True)
+            svc = trybench.TryService(ws, set(), "", ws, surface=surf)
+            open(f, "a").write("export const b = (c: any) => c?.capability === 'read';\n")
+            code, out = svc.surface_check(svc.token)
+            self.assertEqual(code, 200)
+            self.assertFalse(out["passed"])
+            self.assertIn("capability", out["reason"])
+            open(f, "w").write("export const a = 2;\n")
+            code, out = svc.surface_check(svc.token)
+            self.assertTrue(out["passed"], out)
+            self.assertEqual(svc.surface_check("bad")[0], 403)
+            self.assertEqual(svc.calls, 0)

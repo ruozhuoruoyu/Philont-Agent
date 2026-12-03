@@ -47,6 +47,8 @@ SOCK_DIR = os.path.join("/tmp", f"awe_{secrets.token_hex(6)}")
 os.makedirs(SOCK_DIR, mode=0o755, exist_ok=True)
 SOCK = os.path.join(SOCK_DIR, "s.sock")
 SANDBOXED = sandbox.available()
+if sandbox.host_problem():  # a run on a broken host scores the host, not the candidate
+    sys.exit(f"run.py: host not fit: {sandbox.host_problem()}")
 TOKEN = secrets.token_hex(16)
 PHILONT_SERVER = os.path.join(A.philont_dir, "server")
 

@@ -231,7 +231,9 @@ PROPOSER_TASK_OPEN = """You are philont, improving your own code. Your workspace
   test_all.sh   every test suite your change can affect; the build gate runs exactly this
   try_tasks.sh  `./try_tasks.sh start <task_id> ...` runs up to 5 evolve-pool tasks on repo/ as it is now (at most 3
                 runs per proposal; poll with `./try_tasks.sh status <job>`); returns pass/fail, failed checks and
-                key log lines per task
+                key log lines per task. `./try_tasks.sh surface` (free, instant, any number of times) runs the
+                surface gate on repo/ exactly as on submission: forbidden files, size cap, test edits, and lines
+                that mention a tool's `capability` (permission behaviour is not evolvable, so do not key on it)
 
 Work like a developer:
 1. Read priors.md, evidence.md and archive.md. Start from the failure class that covers the MOST failed tasks and find
@@ -243,7 +245,8 @@ Work like a developer:
 4. Run ./check.sh with the tests nearest your change while you work, and ./test_all.sh before you finish. A patch
    that fails test_all.sh is rejected without evaluation. If a test fails because it pins the very behaviour you are
    changing, decide whether that test protects correctness (then change your approach) or only the old
-   implementation (then edit it and name it in test_changes with the reason).
+   implementation (then edit it and name it in test_changes with the reason). Run ./try_tasks.sh surface too: a
+   patch it rejects is discarded before any review.
 5. Before you finish, run ./try_tasks.sh on two or three of your support tasks: confirm in the returned key log
    lines that your changed code path actually runs on them and changes what happens. A patch whose code never
    runs on the failures it cites will be rejected by the review; one that runs but changes nothing is wasted.

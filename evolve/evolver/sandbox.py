@@ -27,6 +27,18 @@ def available() -> bool:
     return os.geteuid() == 0 and all(shutil.which(t) for t in ("unshare", "mount", "setpriv"))
 
 
+def host_problem() -> str:
+    """'' when the host can run sandboxed work. 2026-12-03: some root process replaced /dev/null with a regular
+    file; every unprivileged redirect then failed ("could not open '/dev/null'") and runs went on, silently wrong."""
+    import stat
+    try:
+        if not stat.S_ISCHR(os.stat("/dev/null").st_mode):
+            return "/dev/null is not a character device (restore it: rm -f /dev/null; mknod -m 666 /dev/null c 1 3)"
+    except OSError as e:
+        return f"/dev/null: {e}"
+    return ""
+
+
 def chown_tree(path: str, uid: int = NOBODY[0], gid: int = NOBODY[1]) -> None:
     for root, dirs, files in os.walk(path):
         for n in dirs + files:

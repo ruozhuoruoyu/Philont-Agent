@@ -246,6 +246,9 @@ def cmd_baseline(_a) -> None:
 
 
 def cmd_step(a) -> None:
+    broken = sandbox.host_problem()
+    if broken:
+        sys.exit(f"host not fit to run a step: {broken}")
     s = load_state()
     surface = load_surface()
     arch = Archive(os.path.join(HOME, "archive.jsonl"))
@@ -273,7 +276,7 @@ def cmd_step(a) -> None:
         sys.path.insert(0, os.path.dirname(EVALUATE))
         import evaluate  # noqa: E402
         evaluate.merge_env(s["base_env"], pov, parent_env)
-        with trybench.TryService(ws, set(evolve_rows), parent_env, try_root, TIMEOUT):
+        with trybench.TryService(ws, set(evolve_rows), parent_env, try_root, TIMEOUT, surface=surface):
             text = proposer.run_proposer(s["base_dir"], s["base_env"], ws, os.path.dirname(ws), int(surface.get("phase", 1)),
                                          task=proposer.PROPOSER_TASK_OPEN)
     else:

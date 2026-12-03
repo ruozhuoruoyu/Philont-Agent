@@ -34,6 +34,7 @@ MAX_CALLS = 3
 TRY_SH = r"""#!/bin/sh
 # ./try_tasks.sh start <task_id> [<task_id> ...]   run up to {max_ids} evolve-pool tasks on repo/ as it is now
 # ./try_tasks.sh status <job>                       poll: "running", or per-task results when done
+# ./try_tasks.sh surface                            the surface gate's verdict on repo/ as it is now (free, instant)
 # At most {max_calls} starts per proposal. A run takes about as long as the slowest task (5-20 min): start it,
 # keep reading code, poll every few minutes.
 URL=http://127.0.0.1:{port}
@@ -41,15 +42,18 @@ TOKEN=$(cat "$(dirname "$0")/.try_token")
 case "$1" in
   start) shift; ids=$(printf '"%s",' "$@"); curl -s -X POST "$URL/start" -d "{{\"token\":\"$TOKEN\",\"ids\":[${{ids%,}}]}}" ;;
   status) curl -s "$URL/status?job=$2&token=$TOKEN" ;;
-  *) echo "usage: ./try_tasks.sh start <ids...> | status <job>"; exit 2 ;;
+  surface) curl -s "$URL/surface?token=$TOKEN" ;;
+  *) echo "usage: ./try_tasks.sh start <ids...> | status <job> | surface"; exit 2 ;;
 esac
 echo
 """
 
 
 class TryService:
-    def __init__(self, ws: str, pool_ids: set[str], env_file: str, out_root: str, timeout: int = 1200):
+    def __init__(self, ws: str, pool_ids: set[str], env_file: str, out_root: str, timeout: int = 1200,
+                 surface: dict | None = None):
         self.ws, self.pool_ids, self.env_file, self.out_root, self.timeout = ws, pool_ids, env_file, out_root, timeout
+        self.surface = surface
         self.token = secrets.token_hex(16)
         self.jobs: dict[str, dict] = {}
         self.calls = 0
@@ -78,8 +82,12 @@ class TryService:
                 self._send(code, obj)
 
             def do_GET(self):
-                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-                code, obj = svc.status(q.get("token", [""])[0], q.get("job", [""])[0])
+                u = urllib.parse.urlparse(self.path)
+                q = urllib.parse.parse_qs(u.query)
+                if u.path == "/surface":
+                    code, obj = svc.surface_check(q.get("token", [""])[0])
+                else:
+                    code, obj = svc.status(q.get("token", [""])[0], q.get("job", [""])[0])
                 self._send(code, obj)
 
         self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -131,6 +139,29 @@ class TryService:
         out = {k: v for k, v in j.items() if k != "proc"}
         out["elapsed_sec"] = round(time.time() - j["started"])
         return 200, out
+
+    def surface_check(self, token: str) -> tuple[int, dict]:
+        """The surface gate on the working copy, exactly as the controller will run it on submission (2026-12-03
+        dry run: a proposal was lost to a rule the proposer had only as a comment in surface.json)."""
+        if token != self.token:
+            return 403, {"error": "bad token"}
+        if self.surface is None:
+            return 404, {"error": "no surface rules loaded"}
+        from evolve.evolver.surface import check_candidate
+        try:
+            diff = proposer.repo_diff(self.ws)
+            if sandbox.available():
+                sandbox.chown_tree(os.path.join(self.ws, "repo", ".git"))
+            test_changes = ""
+            try:
+                with open(os.path.join(self.ws, "proposal.json")) as f:
+                    test_changes = str(json.load(f).get("test_changes") or "")
+            except (OSError, ValueError, AttributeError):
+                pass
+            v = check_candidate({"kind": "patch", "diff": diff, "test_changes": test_changes}, self.surface)
+            return 200, {"passed": v.ok, "reason": v.reason}
+        except Exception as e:
+            return 200, {"passed": False, "reason": f"check failed to run: {str(e)[:300]}"}
 
     # --- work ------------------------------------------------------------------------------------------------
     def _run(self, job: str, ids: list[str]) -> None:
