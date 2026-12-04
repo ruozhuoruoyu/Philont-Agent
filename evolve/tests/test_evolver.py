@@ -341,3 +341,25 @@ class RepairLoop(unittest.TestCase):
         self.assertEqual((r[0], n), ("code", 2))
         r, n = loop.gates_with_repair(lambda: ("support", "x"), lambda r, k: None, lambda g: g == "code", 2)
         self.assertEqual((r[0], n), ("support", 0))
+
+
+class Preflight(unittest.TestCase):
+    def test_controls_are_quick_passes_and_real_failures(self):
+        from evolve.evolver import loop
+        rows = {"a": {"success": True, "sec": 300}, "b": {"success": True, "sec": 100}, "c": {"success": False, "sec": 5, "steps": 0},
+                "d": {"success": False, "sec": 200, "steps": 20}, "e": {"success": False, "sec": 90, "steps": 9},
+                "f": {"success": True, "sec": 150}, "g": {"success": True, "sec": 900}}
+        self.assertEqual(loop.pick_controls(rows), (["b", "f", "a"], ["e", "d"]))
+
+    def test_judgement(self):
+        from evolve.evolver import loop
+        good = lambda t, ok: {"task_id": t, "success": ok, "steps": 15, "sec": 200, "outcome": "response"}  # noqa: E731
+        pos, neg = ["a", "b", "c"], ["d", "e"]
+        self.assertTrue(loop.judge_preflight([good("a", 1), good("b", 1), good("c", 0), good("d", 0), good("e", 1)], pos, neg)[0])
+        crash = {"task_id": "c", "success": False, "steps": 0, "sec": 5.7, "outcome": None}
+        ok, why = loop.judge_preflight([good("a", 1), good("b", 1), crash, good("d", 0), good("e", 0)], pos, neg)
+        self.assertFalse(ok)
+        self.assertIn("infrastructure", why)
+        self.assertFalse(loop.judge_preflight([good("a", 1), good("b", 0), good("c", 0), good("d", 0), good("e", 0)], pos, neg)[0])
+        ok, why = loop.judge_preflight([good("a", 1), good("b", 1), good("c", 1), good("d", 1), good("e", 1)], pos, neg)
+        self.assertIn("lenient", why)

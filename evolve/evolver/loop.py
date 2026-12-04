@@ -650,6 +650,70 @@ def supervised_step(a) -> None:
         print(json.dumps(stop, ensure_ascii=False))
 
 
+PREFLIGHT_PASS, PREFLIGHT_FAIL = 3, 2
+
+
+def pick_controls(rows: dict, n_pass: int = PREFLIGHT_PASS, n_fail: int = PREFLIGHT_FAIL) -> tuple[list[str], list[str]]:
+    """Positive controls: the parent's quickest passes; negative controls: its quickest real failures (the agent ran
+    and the checker said no), both from the parent's own evolve-pool run."""
+    ok = sorted((r.get("sec") or 1e9, t) for t, r in rows.items() if r.get("success"))
+    bad = sorted((r.get("sec") or 1e9, t) for t, r in rows.items()
+                 if not r.get("success") and not r.get("error") and (r.get("steps") or 0) > 0 and (r.get("sec") or 0) >= 60)
+    return [t for _, t in ok[:n_pass]], [t for _, t in bad[:n_fail]]
+
+
+def judge_preflight(results: list[dict], pos: list[str], neg: list[str]) -> tuple[bool, str]:
+    """The run may start only when no control crashed (the scores would be corrupt), the grader still passes most
+    known passes and still fails at least one known failure (it is neither broken nor lenient)."""
+    from evolve.evolver.watchdog import is_infra_failure
+    by = {r["task_id"]: r for r in results}
+    crashed = [t for t in pos + neg if t not in by or is_infra_failure(by[t]) or by[t].get("success") is None]
+    if crashed:
+        return False, f"control task(s) {crashed} did not really run (crash at start or no result): infrastructure"
+    passed = [t for t in pos if by[t].get("success")]
+    failed = [t for t in neg if not by[t].get("success")]
+    if len(passed) < len(pos) - 1:
+        return False, f"only {len(passed)}/{len(pos)} known-pass tasks passed {passed}: the agent or grader is broken"
+    if neg and not failed:
+        return False, f"every known-fail task passed {neg}: the grader looks lenient"
+    return True, f"known passes {len(passed)}/{len(pos)}, known failures still failing {len(failed)}/{len(neg)}, no crashes"
+
+
+def cmd_preflight(_a) -> None:
+    """Before a run (RSI-Prime's pre-execution checks, owner go-ahead 2026-12-04): run the parent, sandboxed exactly
+    as try/verify/screen runs are, on known passes and known failures. 12-03's sandbox stage collision crashed one
+    task in two at start and was only found hours later in the scores; this finds such a fault in minutes."""
+    broken = sandbox.host_problem()
+    if broken:
+        sys.exit(f"preflight: host fault: {broken}")
+    s = load_state()
+    rows = open_rows(s["parent_runs"]["evolve"])
+    pos, neg = pick_controls(rows)
+    stamp = time.strftime("%m%d-%H%M%S")
+    base = os.path.join(HOME, "preflight", stamp)
+    ws = os.path.join(base, "ws")
+    os.makedirs(ws)
+    proposer.write_repo(ws, s["base_dir"])
+    if sandbox.available():
+        sandbox.chown_tree(ws)
+    sys.path.insert(0, os.path.dirname(EVALUATE))
+    import evaluate  # noqa: E402
+    env = os.path.join(base, "parent.env")
+    evaluate.merge_env(s["base_env"], s["parent"]["overrides"], env)
+    out = trybench.run_ids(ws, pos + neg, env, os.path.join(base, "t"), TIMEOUT)
+    sandbox.unlock_tree(os.path.join(ws, "repo"))
+    shutil.rmtree(os.path.join(ws, "repo"), ignore_errors=True)
+    shutil.rmtree(os.path.join(base, "t", "repo"), ignore_errors=True)
+    if "error" in out:
+        ok, why = False, f"control runs could not start: {out['error'][:300]}"
+    else:
+        ok, why = judge_preflight(out["results"], pos, neg)
+    print(json.dumps({"result": "preflight-ok" if ok else "preflight-failed", "why": why, "pos": pos, "neg": neg,
+                      "runs": [{k: r.get(k) for k in ("task_id", "success", "steps", "sec", "error")} for r in out.get("results", [])]}))
+    if not ok:
+        sys.exit(1)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -661,6 +725,7 @@ def main() -> None:
     i.add_argument("--sealed-pool", required=True)
     i.add_argument("--slices", type=int, default=4)
     sub.add_parser("baseline")
+    sub.add_parser("preflight")
     st = sub.add_parser("step")
     st.add_argument("--dry-run", action="store_true")
     ap_ = sub.add_parser("approve")
@@ -668,7 +733,8 @@ def main() -> None:
     a = ap.parse_args()
     if a.cmd == "step":
         return supervised_step(a)
-    {"init": cmd_init, "baseline": cmd_baseline, "step": cmd_step, "approve": cmd_approve}[a.cmd](a)
+    {"init": cmd_init, "baseline": cmd_baseline, "step": cmd_step, "approve": cmd_approve,
+     "preflight": cmd_preflight}[a.cmd](a)
 
 
 if __name__ == "__main__":

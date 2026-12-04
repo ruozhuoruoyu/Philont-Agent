@@ -226,7 +226,8 @@ def run_ids(ws: str, ids: list[str], env_file: str, base: str, timeout: int) -> 
                 row = lines[-1] if lines else {}
             log = os.path.join(sdir, "tasks", tid, "stdout.log")
             results.append({"task_id": tid, "success": row.get("success"), "completed": row.get("completed"),
-                            "sec": row.get("sec"), "error": row.get("error"),
+                            "sec": row.get("sec"), "error": row.get("error"), "steps": row.get("steps"),
+                            "outcome": row.get("outcome"),
                             "failed_requirements": row.get("fail_requirements", []),
                             "key_log_lines": proposer._key_lines(log)[-40:] if os.path.exists(log) else []})
         return {"results": results}
