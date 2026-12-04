@@ -299,10 +299,11 @@ class SealedFeedback(unittest.TestCase):
 class ContemporaneousControl(unittest.TestCase):
     def test_parent_runs_alongside_the_child_and_is_the_comparison(self):
         from evolve.evolver import loop
-        calls, compares = [], []
+        calls, compares, seeds_seen = [], [], set()
         orig = (loop.evaluate_run, loop.evaluate_compare, loop.save_state)
         try:
-            loop.evaluate_run = lambda s, name, pool, seeds, ov, d, limit=0, **k: calls.append((name, ov, d, limit)) or {}
+            loop.evaluate_run = lambda s, name, pool, seeds, ov, d, limit=0, **k: (
+                seeds_seen.add(seeds) or calls.append((name, ov, d, limit)) or {})
             def cmp(s, parents, child, sequential=False, final=False, band_from=None):
                 compares.append((parents, child, band_from))
                 return {"state": "continue" if len(compares) < 3 else "reject", "accept": False, "reasons": []}
@@ -315,6 +316,7 @@ class ContemporaneousControl(unittest.TestCase):
                              sorted([("c1-sealed", 20), ("c1-sealed-ctl", 20), ("c1-sealed", 40), ("c1-sealed-ctl", 40),
                                      ("c1-sealed", 60), ("c1-sealed-ctl", 60)]))
             self.assertIn(("c1-sealed-ctl", {"P": "1"}, "/parent", 20), calls)
+            self.assertEqual(seeds_seen, {4}, "both arms run 4 seeds (A/A calibration, 2026-12-04)")
             self.assertTrue(all(p == ["c1-sealed-ctl"] and b == ["c1-sealed-ctl"] for p, _, b in compares))
             st = {}
             self.assertEqual(loop.sealed_budget_check(st), "")

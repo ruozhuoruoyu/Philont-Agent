@@ -204,7 +204,12 @@ def evaluate_compare(s: dict, parent_names: list[str], child_name: str, sequenti
     return json.loads(p.stdout.strip().splitlines()[-1])
 
 
-SEQ_BATCH = 20  # sealed tasks per sequential batch (× 2 seeds)
+SEQ_BATCH = 20  # sealed tasks per sequential batch (× SEALED_SEEDS seeds, each arm)
+# Seeds per arm in the sealed sequential test. 2 -> 4 on 2026-12-04 (owner): an A/A run (parent vs parent, run
+# together) went 2:5 with 13 ties on 20 tasks, and a simulation calibrated to the parent's per-task pass rates
+# gave 2 seeds a 14% / 46% chance to accept a true +4.7 / +9.4 pt gain; 4 seeds give 22% / 70% for about twice
+# the task runs, at the same ~2% false-accept rate. Loosening the alternative (P1 0.6) bought nothing.
+SEALED_SEEDS = 4
 
 
 def sealed_sequential(s: dict, child_name: str, overrides: dict[str, str], child_dir: str) -> dict:
@@ -222,8 +227,8 @@ def sealed_sequential(s: dict, child_name: str, overrides: dict[str, str], child
     while True:
         limit += SEQ_BATCH
         with ThreadPoolExecutor(2) as ex:
-            jobs = [ex.submit(evaluate_run, s, child_name, "sealed", 2, overrides, child_dir, limit=limit),
-                    ex.submit(evaluate_run, s, ctl, "sealed", 2, s["parent"]["overrides"], s["base_dir"], limit=limit)]
+            jobs = [ex.submit(evaluate_run, s, child_name, "sealed", SEALED_SEEDS, overrides, child_dir, limit=limit),
+                    ex.submit(evaluate_run, s, ctl, "sealed", SEALED_SEEDS, s["parent"]["overrides"], s["base_dir"], limit=limit)]
             for j in jobs:
                 j.result()
         d = evaluate_compare(s, [ctl], child_name, sequential=True, band_from=[ctl])
