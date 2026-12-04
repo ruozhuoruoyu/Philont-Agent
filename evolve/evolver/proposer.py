@@ -290,6 +290,20 @@ If nothing you could change in repo/ within the rules addresses the dominant fai
 That is a valued result. Never stretch a change whose mechanism the logs do not show. Then reply with one line."""
 
 
+def blocked_preamble(blocks: dict, notes: list) -> str:
+    """First lines of the task when the supervisor has blocked files: they are locked in repo/ and any patch that
+    touches them is rejected, so the proposer must pick a different failure class or mechanism."""
+    if not blocks:
+        return ""
+    lines = ["BLOCKED THIS STEP (read first). These files are locked in repo/ (writes fail) and any patch touching "
+             "them is rejected before review. Do not diagnose a fix that lives in them: choose a failure class whose "
+             "cause is elsewhere."]
+    for path in sorted(blocks):
+        why = next((n["why"] for n in reversed(notes) if path in n.get("files", [])), "")
+        lines.append(f"- {path}: {why}")
+    return "\n".join(lines) + "\n\n"
+
+
 def open_task() -> str:
     """The phase-3 task text, formatted (before 12-03 it went out raw, braces doubled)."""
     return PROPOSER_TASK_OPEN.format(rounds=PROPOSER_TOOL_ROUNDS_OPEN, minutes=PROPOSER_TURN_SEC_OPEN // 60)

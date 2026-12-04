@@ -463,3 +463,38 @@ class GatewayRetry(unittest.TestCase):
             json.dump({"outcomeType": "error", "error": "TypeError: x is undefined"}, open(os.path.join(out, "result.json"), "w"))
             self.assertIn("TypeError", proposer.turn_error(out))
             self.assertIsNone(proposer.TRANSIENT_ERROR.search("TypeError: x is undefined"))
+
+
+class BlockEnforcement(unittest.TestCase):
+    def test_preamble_names_blocked_files_first(self):
+        t = proposer.blocked_preamble({"server/src/x.ts": 2}, [{"files": ["server/src/x.ts"], "why": "lost twice"}])
+        self.assertTrue(t.startswith("BLOCKED THIS STEP"))
+        self.assertIn("server/src/x.ts: lost twice", t)
+        self.assertEqual(proposer.blocked_preamble({}, []), "")
+
+    @unittest.skipUnless(os.geteuid() == 0, "chattr needs root")
+    def test_locked_file_cannot_be_written_by_nobody_and_tree_unlocks(self):
+        from evolve.evolver import sandbox
+        import shutil
+        import subprocess
+        d = tempfile.mkdtemp(dir="/root")
+        try:
+            f = os.path.join(d, "a.ts")
+            open(f, "w").write("x")
+            sandbox.chown_tree(d)
+            self.assertEqual(sandbox.lock_files([f]), [f])
+            sandbox.chown_tree(d)  # must not raise on the immutable file
+            g = os.path.join(d, "b.ts")
+            open(g, "w").write("x")
+            sandbox.chown_tree(d)
+            if not sandbox.available():
+                self.skipTest("no sandbox")
+            env = {"PATH": "/usr/bin:/bin"}
+            subprocess.run(sandbox.wrap(["sh", "-c", f"echo y > {f}; rm -f {f}; mv {f} {d}/c; echo y > {g}"], env,
+                                        rw=[d], ro=[], cwd=d), capture_output=True)
+            self.assertEqual(open(f).read(), "x")  # locked: not written, removed or renamed
+            self.assertEqual(open(g).read(), "y\n")  # the same sandbox could write an unlocked file
+        finally:
+            sandbox.unlock_tree(d)
+            shutil.rmtree(d)
+        self.assertFalse(os.path.exists(d))

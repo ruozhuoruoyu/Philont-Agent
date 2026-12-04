@@ -16,6 +16,7 @@ the host because the proposer needs the model gateway.
 from __future__ import annotations
 
 import os
+import subprocess
 import shlex
 import shutil
 
@@ -44,9 +45,26 @@ def chown_tree(path: str, uid: int = NOBODY[0], gid: int = NOBODY[1]) -> None:
         for n in dirs + files:
             try:
                 os.lchown(os.path.join(root, n), uid, gid)
-            except FileNotFoundError:
+            except (FileNotFoundError, PermissionError):  # PermissionError: a supervisor-locked (immutable) file
                 pass
     os.lchown(path, uid, gid)
+
+
+def lock_files(paths: list[str]) -> list[str]:
+    """Make files immutable (chattr +i): the sandboxed proposer can neither write, replace nor delete them, so an
+    edit to a supervisor-blocked file fails at once instead of after a 90-minute turn (12-04: two steps in a row
+    patched a blocked file it had been told about in archive.md). Returns the paths locked."""
+    done = []
+    for p in paths:
+        if os.path.isfile(p) and subprocess.run(["chattr", "+i", p], capture_output=True).returncode == 0:
+            done.append(p)
+    return done
+
+
+def unlock_tree(path: str) -> None:
+    """Undo lock_files under `path` (before any rmtree: an immutable file cannot be deleted)."""
+    if os.path.isdir(path):
+        subprocess.run(["chattr", "-R", "-i", path], capture_output=True)
 
 
 def wrap(cmd: list[str], env: dict[str, str], rw: list[str], ro: list[str], cwd: str,

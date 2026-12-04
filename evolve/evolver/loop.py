@@ -373,7 +373,8 @@ def _repair_brief(gate: str, why: str, cid: str, vr: dict | None) -> list[str]:
 
 
 def _repair_turn(s, surface, ws, evolve_rows, parent_env, try_root, pov, gaps: list[str]) -> str:
-    with trybench.TryService(ws, set(evolve_rows), parent_env, try_root, TIMEOUT, surface=surface):
+    with trybench.TryService(ws, set(evolve_rows), parent_env, try_root, TIMEOUT, surface=surface,
+                                 blocked=lambda files: supervisor.blocked_reason(s, files)):
         return proposer.run_proposer(s["base_dir"], s["base_env"], ws, os.path.dirname(ws), int(surface.get("phase", 1)),
                                      task=proposer.followup_task(ws, gaps, proposer.open_task(), repair=True),
                                      timeout=proposer.PROPOSER_TURN_SEC_OPEN)
@@ -408,6 +409,9 @@ def cmd_step(a) -> None:
             for path, left in sorted(s["supervisor_blocks"].items()):
                 why = next((n["why"] for n in reversed(s.get("supervisor_notes", [])) if path in n.get("files", [])), "")
                 f.write(f"- {path} ({left} more step(s)): {why}\n")
+        # Enforced, not only written down: the files are locked in the working copy and named first in the task.
+        if os.path.isdir(os.path.join(ws, "repo")):
+            sandbox.lock_files([os.path.join(ws, "repo", p) for p in s["supervisor_blocks"]])
     open_phase = proposer.open_phase(surface)
     parent_env = try_root = None
     if open_phase:
@@ -419,8 +423,9 @@ def cmd_step(a) -> None:
         import evaluate  # noqa: E402
         evaluate.merge_env(s["base_env"], pov, parent_env)
         followups = []
-        with trybench.TryService(ws, set(evolve_rows), parent_env, try_root, TIMEOUT, surface=surface) as svc:
-            task = proposer.open_task()
+        with trybench.TryService(ws, set(evolve_rows), parent_env, try_root, TIMEOUT, surface=surface,
+                                 blocked=lambda files: supervisor.blocked_reason(s, files)) as svc:
+            task = proposer.blocked_preamble(s.get("supervisor_blocks", {}), s.get("supervisor_notes", [])) + proposer.open_task()
             text = proposer.run_proposer(s["base_dir"], s["base_env"], ws, os.path.dirname(ws), int(surface.get("phase", 1)),
                                          task=task, timeout=proposer.PROPOSER_TURN_SEC_OPEN)
             # Read the workspace back and send the gap into one more turn (at most FOLLOWUP_MAX): the proposer's
@@ -439,6 +444,7 @@ def cmd_step(a) -> None:
         try_summary = None
     prop = proposer.parse_proposal(text)
     if prop is None:
+        sandbox.unlock_tree(os.path.join(ws, "repo"))
         shutil.rmtree(os.path.join(ws, "repo"), ignore_errors=True)
         print(json.dumps({"result": "no-proposal", "workspace": ws,
                           "followups": len(try_summary.get("followups", [])) if try_summary else 0}))
@@ -462,7 +468,8 @@ def cmd_step(a) -> None:
         if try_summary.get("followups"):
             arch.record_gate(cid, "readback", True, f"{len(try_summary['followups'])} follow-up turn(s) after the workspace "
                              f"showed: {try_summary['followups']}", info=True)
-    drop_repo = lambda: shutil.rmtree(os.path.join(ws, "repo"), ignore_errors=True)  # noqa: E731
+    drop_repo = lambda: (sandbox.unlock_tree(os.path.join(ws, "repo")),  # noqa: E731
+                         shutil.rmtree(os.path.join(ws, "repo"), ignore_errors=True))
     if prop.get("kind") == "none":
         # A finding: the dominant failure is not controlled by anything on the surface. Recorded for the owner
         # and shown to later proposers; it is what tells us which unit the surface should gain.

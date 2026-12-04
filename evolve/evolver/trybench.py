@@ -51,9 +51,10 @@ echo
 
 class TryService:
     def __init__(self, ws: str, pool_ids: set[str], env_file: str, out_root: str, timeout: int = 1200,
-                 surface: dict | None = None):
+                 surface: dict | None = None, blocked=None):
         self.ws, self.pool_ids, self.env_file, self.out_root, self.timeout = ws, pool_ids, env_file, out_root, timeout
         self.surface = surface
+        self.blocked = blocked  # files -> reason ('' when none is blocked by the supervisor)
         self.token = secrets.token_hex(16)
         self.jobs: dict[str, dict] = {}
         self.calls = 0
@@ -159,6 +160,11 @@ class TryService:
             except (OSError, ValueError, AttributeError):
                 pass
             v = check_candidate({"kind": "patch", "diff": diff, "test_changes": test_changes}, self.surface)
+            if v.ok and self.blocked:
+                from evolve.evolver.surface import changed_files
+                why = self.blocked(changed_files(diff))
+                if why:
+                    return 200, {"passed": False, "reason": why}
             return 200, {"passed": v.ok, "reason": v.reason}
         except Exception as e:
             return 200, {"passed": False, "reason": f"check failed to run: {str(e)[:300]}"}
