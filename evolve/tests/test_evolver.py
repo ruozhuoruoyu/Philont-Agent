@@ -304,17 +304,17 @@ class SealedFeedback(unittest.TestCase):
 class ContemporaneousControl(unittest.TestCase):
     def test_parent_runs_alongside_the_child_and_is_the_comparison(self):
         from evolve.evolver import loop
-        calls, compares, seeds_seen = [], [], set()
+        calls, compares, seeds_seen, slices_seen = [], [], set(), set()
         orig = (loop.evaluate_run, loop.evaluate_compare, loop.save_state)
         try:
             loop.evaluate_run = lambda s, name, pool, seeds, ov, d, limit=0, **k: (
-                seeds_seen.add(seeds) or calls.append((name, ov, d, limit)) or {})
+                seeds_seen.add(seeds) or slices_seen.add(k.get("slices")) or calls.append((name, ov, d, limit)) or {})
             def cmp(s, parents, child, sequential=False, final=False, band_from=None):
                 compares.append((parents, child, band_from))
                 return {"state": "continue" if len(compares) < 3 else "reject", "accept": False, "reasons": []}
             loop.evaluate_compare = cmp
             loop.save_state = lambda s: None
-            s = {"parent": {"id": "root", "overrides": {"P": "1"}}, "base_dir": "/parent"}
+            s = {"parent": {"id": "root", "overrides": {"P": "1"}}, "base_dir": "/parent", "slices": 4}
             d = loop.sealed_sequential(s, "c1-sealed", {"P": "2"}, "/child")
             self.assertEqual(d["control"], "c1-sealed-ctl")
             self.assertEqual(sorted((n, l) for n, _, _, l in calls),
@@ -322,6 +322,7 @@ class ContemporaneousControl(unittest.TestCase):
                                      ("c1-sealed", 60), ("c1-sealed-ctl", 60)]))
             self.assertIn(("c1-sealed-ctl", {"P": "1"}, "/parent", 20), calls)
             self.assertEqual(seeds_seen, {4}, "both arms run 4 seeds (A/A calibration, 2026-12-04)")
+            self.assertEqual(slices_seen, {2}, "4 seeds x 2 slices per arm: the 2-seed load, not 32 servers (OOM 12-05)")
             self.assertTrue(all(p == ["c1-sealed-ctl"] and b == ["c1-sealed-ctl"] for p, _, b in compares))
             st = {}
             self.assertEqual(loop.sealed_budget_check(st), "")
@@ -330,6 +331,48 @@ class ContemporaneousControl(unittest.TestCase):
             self.assertEqual(st["sealed_budget"]["used"], loop.SEALED_DECISIONS_PER_DRAW)
         finally:
             loop.evaluate_run, loop.evaluate_compare, loop.save_state = orig
+
+
+class ResumeSealed(unittest.TestCase):
+    """A step killed after its screen passed resumes at the sealed test, under a new run name, once."""
+
+    def _run(self, gates, status="proposed", parent="root"):
+        from types import SimpleNamespace
+        from evolve.evolver import loop
+        home = tempfile.mkdtemp()
+        os.makedirs(os.path.join(home, "children", "c1"))
+        arch = Archive(os.path.join(home, "archive.jsonl"))
+        arch._append({"id": "c1", "parent": parent, "candidate": {"kind": "patch", "diff": diff_for("server/src/x.ts"),
+                      "protocol": "fresh"}, "status": status, "gates": gates, "created": 1})
+        seen = {}
+        orig = (loop.HOME, loop.load_state, loop.load_surface, loop.sealed_sequential, loop.save_state, loop.sandbox.host_problem)
+        state = {"parent": {"id": "root", "overrides": {"P": "1"}}, "base_dir": "/parent", "sealed_budget": {"draw": 1, "used": 0, "max": 12}}
+        try:
+            loop.HOME, loop.load_state, loop.load_surface = home, lambda: state, lambda: {"units": []}
+            loop.save_state = lambda s: None
+            loop.sandbox.host_problem = lambda: ""
+            loop.sealed_sequential = lambda s, name, ov, d: seen.update(name=name, ov=ov, dir=d) or {"accept": False, "reasons": ["r"]}
+            loop.cmd_resume_sealed(SimpleNamespace(cid="c1"))
+        finally:
+            (loop.HOME, loop.load_state, loop.load_surface, loop.sealed_sequential, loop.save_state,
+             loop.sandbox.host_problem) = orig
+        return seen, state, Archive(os.path.join(home, "archive.jsonl")).get("c1"), home
+
+    def test_resumes_after_a_passed_screen_under_a_new_name(self):
+        seen, state, row, home = self._run([{"gate": "review", "passed": True}, {"gate": "screen", "passed": True}])
+        self.assertTrue(seen["name"].startswith("c1-sealed-r"), "never the killed run's name: no mixing of partial rows")
+        self.assertEqual(seen["dir"], os.path.join(home, "children", "c1"))
+        self.assertEqual(state["sealed_budget"]["used"], 1)
+        self.assertEqual(row["status"], "rejected:sealed")
+
+    def test_refuses_without_a_passed_screen_or_with_a_decision(self):
+        for gates, status in (([{"gate": "review", "passed": True}], "proposed"),
+                              ([{"gate": "screen", "passed": False}], "rejected:screen"),
+                              ([{"gate": "screen", "passed": True}, {"gate": "sealed", "passed": False}], "rejected:sealed")):
+            with self.assertRaises(SystemExit):
+                self._run(gates, status)
+        with self.assertRaises(SystemExit):
+            self._run([{"gate": "screen", "passed": True}], parent="c-other")
 
 
 class RepairLoop(unittest.TestCase):

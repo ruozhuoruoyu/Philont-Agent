@@ -62,9 +62,10 @@ def save_state(s: dict) -> None:
 
 
 def evaluate_run(s: dict, name: str, pool_key: str, seeds: int, overrides: dict[str, str], candidate_dir: str,
-                 protocol: str = "fresh", phase: str = "all", limit: int = 0) -> dict:
+                 protocol: str = "fresh", phase: str = "all", limit: int = 0, slices: int = 0) -> dict:
     cmd = [sys.executable, EVALUATE, "run", "--name", name, "--candidate-dir", candidate_dir, "--base-env", s["base_env"],
-           "--pool", s["pools"][pool_key], "--seeds", str(seeds), "--slices", str(s.get("slices", 4)), "--timeout", str(TIMEOUT)]
+           "--pool", s["pools"][pool_key], "--seeds", str(seeds), "--slices", str(slices or s.get("slices", 4)),
+           "--timeout", str(TIMEOUT)]
     if protocol == "learn-freeze":
         cmd += ["--memory", "learn-freeze", "--learn-pool", s["pools"]["evolve"], "--phase", phase]
     for k, v in overrides.items():
@@ -212,6 +213,13 @@ SEQ_BATCH = 20  # sealed tasks per sequential batch (× SEALED_SEEDS seeds, each
 SEALED_SEEDS = 4
 
 
+def sealed_slices(s: dict) -> int:
+    """Slices per arm in the sealed test. Every slice of every seed is one AppWorld server (~420 MB) plus an agent,
+    all at once; 2026-12-05 the 2 -> 4 seed change doubled that to 32 servers (13.5 GB) on a 15 GB host and the OOM
+    killer ended the run. Held at the 2-seed load: slices x seeds per arm stays 2 x the configured slices."""
+    return max(1, s.get("slices", 4) * 2 // SEALED_SEEDS)
+
+
 def sealed_sequential(s: dict, child_name: str, overrides: dict[str, str], child_dir: str) -> dict:
     """Run the sealed pool in batches and stop as soon as the sequential test decides (stats.decide_sequential).
 
@@ -227,8 +235,10 @@ def sealed_sequential(s: dict, child_name: str, overrides: dict[str, str], child
     while True:
         limit += SEQ_BATCH
         with ThreadPoolExecutor(2) as ex:
-            jobs = [ex.submit(evaluate_run, s, child_name, "sealed", SEALED_SEEDS, overrides, child_dir, limit=limit),
-                    ex.submit(evaluate_run, s, ctl, "sealed", SEALED_SEEDS, s["parent"]["overrides"], s["base_dir"], limit=limit)]
+            jobs = [ex.submit(evaluate_run, s, child_name, "sealed", SEALED_SEEDS, overrides, child_dir, limit=limit,
+                              slices=sealed_slices(s)),
+                    ex.submit(evaluate_run, s, ctl, "sealed", SEALED_SEEDS, s["parent"]["overrides"], s["base_dir"], limit=limit,
+                              slices=sealed_slices(s))]
             for j in jobs:
                 j.result()
         d = evaluate_compare(s, [ctl], child_name, sequential=True, band_from=[ctl])
@@ -720,6 +730,52 @@ def cmd_seed(a) -> None:
                       "gate": "sealed", "why": d["reasons"], "screen": f"{pr.wins}:{pr.losses}", "seed": True}))
 
 
+def cmd_resume_sealed(a) -> None:
+    """Run the sealed test of a candidate whose step died after its screen passed (2026-12-05: the OOM killer ended
+    step 1 of the rebaselined run as its sealed test started). Every earlier gate stands as recorded; the sealed
+    test itself starts over (both arms, from batch 1), so a half-run batch is never mixed with a new one."""
+    broken = sandbox.host_problem()
+    if broken:
+        sys.exit(f"host not fit to run a step: {broken}")
+    s = load_state()
+    surface = load_surface()
+    arch = Archive(os.path.join(HOME, "archive.jsonl"))
+    row = arch.get(a.cid)
+    if row is None:
+        sys.exit(f"no candidate {a.cid}")
+    gates = [g for g in row.get("gates", []) if not g.get("info")]
+    if row.get("parent") != s["parent"]["id"]:
+        sys.exit(f"{a.cid} was proposed on parent {row.get('parent')}, the parent is now {s['parent']['id']}")
+    if any(g["gate"] == "sealed" for g in gates) or str(row.get("status", "")).startswith(("rejected", "accepted")):
+        sys.exit(f"{a.cid} already has a decision ({row.get('status')})")
+    if not gates or gates[-1]["gate"] != "screen" or not gates[-1]["passed"]:
+        sys.exit(f"{a.cid}: the last gate is not a passed screen, nothing to resume")
+    candidate = row["candidate"]
+    if (candidate.get("protocol") or unit_of(surface, candidate).get("protocol", "fresh")) != "fresh":
+        sys.exit("only the fresh protocol resumes here")
+    child_dir = os.path.join(HOME, "children", a.cid) if candidate.get("kind") in ("diff", "patch") else s["base_dir"]
+    if not os.path.isdir(child_dir):
+        sys.exit(f"the child checkout {child_dir} is gone")
+    spent = sealed_budget_check(s)
+    if spent:
+        print(json.dumps({"result": "stopped", "id": a.cid, "gate": "sealed", "why": spent}))
+        sys.exit(3)
+    # A new run name: the killed run's partial rows (under the sealed home, which this controller never reads) are
+    # never mixed into the new test, whatever slicing they were run with.
+    name = f"{a.cid}-sealed-r{time.strftime('%d%H%M')}"
+    child_ov = {**s["parent"]["overrides"], **env_overrides(candidate, surface)}
+    arch.record_gate(a.cid, "resume", True, f"sealed test restarted as {name} after the step was interrupted", info=True)
+    d = sealed_sequential(s, name, child_ov, child_dir)
+    sealed_budget_spend(s)
+    arch.record_gate(a.cid, "sealed", d["accept"], "fresh: " + "; ".join(d["reasons"]))
+    if not d["accept"]:
+        print(json.dumps({"result": "rejected", "id": a.cid, "gate": "sealed", "why": d["reasons"]}))
+        return
+    arch.set_status(a.cid, "accepted-pending-owner", overrides=child_ov, protocol="fresh",
+                    runs={"screen": f"{a.cid}-screen", "sealed": [name]}, base_dir=child_dir)
+    print(json.dumps({"result": "accepted-pending-owner", "id": a.cid}))
+
+
 PREFLIGHT_PASS, PREFLIGHT_FAIL = 3, 2
 
 
@@ -824,11 +880,13 @@ def main() -> None:
     st.add_argument("--dry-run", action="store_true")
     ap_ = sub.add_parser("approve")
     ap_.add_argument("cid")
+    rs = sub.add_parser("resume-sealed")
+    rs.add_argument("cid")
     a = ap.parse_args()
     if a.cmd == "step":
         return supervised_step(a)
     {"init": cmd_init, "baseline": cmd_baseline, "step": cmd_step, "approve": cmd_approve,
-     "preflight": cmd_preflight, "seed": cmd_seed}[a.cmd](a)
+     "preflight": cmd_preflight, "seed": cmd_seed, "resume-sealed": cmd_resume_sealed}[a.cmd](a)
 
 
 if __name__ == "__main__":
