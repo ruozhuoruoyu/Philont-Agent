@@ -52,7 +52,10 @@ if sandbox.host_problem():  # a run on a broken host scores the host, not the ca
 TOKEN = secrets.token_hex(16)
 PHILONT_SERVER = os.path.join(A.philont_dir, "server")
 
-# Byte-identical to philosophers/experiments/116-appworld/run_aw.py (exp 137 comparability).
+# From philosophers/experiments/116-appworld/run_aw.py (exp 137), with one correction (owner 2026-12-04, headroom
+# audit): the old text said "'friends/family' means my phone contacts", and 6 of 22 persistent evolve-pool failures
+# (3d9a636_*, 32616b5_*) were the agent taking ALL contacts where the checker wants only those labelled friend.
+# Runs before this change are not comparable with runs after it.
 TASK_TMPL = ("I am your supervisor, and you are an AI Assistant whose job is to complete my day-to-day tasks fully autonomously inside AppWorld, a simulated phone/computer whose apps (spotify, venmo, gmail, phone, file_system, amazon, splitwise, simple_note, todoist) are exposed as Python APIs.\n"
              "The ONLY way to act is the `shell` tool running the `aw` command, which executes Python in a stateful REPL (variables persist between calls):\n"
              "  aw exec <<'EOF'\n  <python code>\n  EOF\n"
@@ -60,7 +63,7 @@ TASK_TMPL = ("I am your supervisor, and you are an AI Assistant whose job is to 
              "Inside the code: apis.api_docs.show_app_descriptions(); apis.api_docs.show_api_descriptions(app_name='spotify'); apis.api_docs.show_api_doc(app_name='spotify', api_name='login') show the available apps/APIs/specs; always print() what you want to see. "
              "Example: passwords = apis.supervisor.show_account_passwords(); token = apis.spotify.login(username='<my email>', password=<spotify password>)['access_token']; then call that app's APIs with access_token=token. Paginated APIs: loop page_index until an empty page.\n"
              "Key instructions: act fully on your own, never ask me anything; never invent or guess values (look them up via APIs); when I omit details choose any valid value; avoid collateral damage (only do what I ask). "
-             "My personal info (credentials, addresses, cards) is in the supervisor app; 'friends/family' means my phone contacts; get the current date/time from datetime.now() or the phone app, never from your own clock; use complete day ranges for 'yesterday' etc.; 'file system' means the file_system app. "
+             "My personal info (credentials, addresses, cards) is in the supervisor app; people I name by relationship ('friends', 'family', 'coworkers', 'roommates', ...) are those of my phone contacts whose relationship is that one; get the current date/time from datetime.now() or the phone app, never from your own clock; use complete day ranges for 'yesterday' etc.; 'file system' means the file_system app. "
              "Always read an API's spec (show_api_doc) before calling it; write small chunks of code, one chunk per call; do not use readFile/writeFile or any other tool (they act on an unrelated machine).\n"
              "You MUST finish by running apis.supervisor.complete_task(answer=...) if the task asks a question (answer = only the entity/number/value, not a sentence; numbers numeric) or apis.supervisor.complete_task() if it does not. Do not call it before the work is fully done. Then reply with a two-line report.\n\n"
              "My name is: {first} {last}. My personal email is {email} and phone number is {phone}.\nTask: {instr}")

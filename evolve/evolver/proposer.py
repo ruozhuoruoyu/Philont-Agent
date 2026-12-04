@@ -89,8 +89,9 @@ def failure_classes(digest: list[dict], timeout: int) -> list[str]:
     errored = [d for d in digest if d.get("error")]
     other = n - len(wall) - len(false_done)
     return [
-        f"- {len(false_done)} of {n}: the agent finished and marked the task complete, and the checker failed it "
-        "(a wrong answer or a wrong final state that the agent did not notice)",
+        f"- {len(false_done)} of {n}: the agent called complete_task and the checker failed it. This says only that "
+        "the run ended normally, NOT that a write was skipped: read each task's failed_requirements for what was "
+        "wrong (a missing change, an extra or wrong change, a wrong value, a wrong answer)",
         f"- {len(wall)} of {n}: ended within 200 s of the {timeout} s wall (ran out of time)",
         f"- {other} of {n}: other (gave up, crashed or never marked complete)" + (f"; {len(errored)} with a runner error" if errored else ""),
     ]

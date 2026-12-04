@@ -148,7 +148,7 @@ class FindingsClosedUnitsAndPatches(unittest.TestCase):
         digest = [{"task_id": f"t{i}", "completed": True, "sec": 300} for i in range(5)] + \
                  [{"task_id": "w", "completed": False, "sec": 1150}, {"task_id": "x", "completed": False, "sec": 200}]
         lines = proposer.failure_classes(digest, 1200)
-        self.assertTrue(lines[0].startswith("- 5 of 7: the agent finished and marked the task complete"))
+        self.assertTrue(lines[0].startswith("- 5 of 7: the agent called complete_task and the checker failed it"))
         self.assertTrue(lines[1].startswith("- 1 of 7: ended within 200 s"))
         self.assertIn("1 of 7: other", lines[2])
 

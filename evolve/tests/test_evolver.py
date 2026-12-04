@@ -280,6 +280,11 @@ class SealedDraws(unittest.TestCase):
         self.assertFalse(set(third["task_ids"]) & set(new["retired_ids"]) )
         with self.assertRaises(SystemExit):
             ev.redraw_pool(dict(pool, task_ids=split[:28]))
+        # Scenarios handed to the open pools are never drawn for sealed use, fresh or reused.
+        opened = dict(pool, open_scenarios=["s04", "s05", "s06", "s07"])
+        drawn, fresh_o = ev.redraw_pool(opened)
+        self.assertFalse({t.split("_")[0] for t in drawn["task_ids"]} & set(opened["open_scenarios"]))
+        self.assertEqual(fresh_o, 2)  # only s08, s09 are fresh now
 
 
 class SealedFeedback(unittest.TestCase):

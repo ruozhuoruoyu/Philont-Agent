@@ -264,7 +264,9 @@ def redraw_pool(pool: dict, size: int | None = None) -> tuple[dict, int]:
     size = size or len(pool["task_ids"])
     retired = list(dict.fromkeys(pool.get("retired_ids", []) + pool["task_ids"]))
     used_scen = {t.split("_")[0] for t in retired}
-    left = [t for t in pool["split_ids"] if t not in set(retired)]
+    # open_scenarios: scenarios of this split given to the open pools (evolve/screen) — never drawn for sealed use.
+    opened = set(pool.get("open_scenarios", []))
+    left = [t for t in pool["split_ids"] if t not in set(retired) and t.split("_")[0] not in opened]
     by_scen: dict[str, list[str]] = {}
     for t in left:
         by_scen.setdefault(t.split("_")[0], []).append(t)
