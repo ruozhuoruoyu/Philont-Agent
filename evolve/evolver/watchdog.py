@@ -195,7 +195,7 @@ def tick(state: dict) -> None:
         with open(steps_log, errors="replace") as f:
             f.seek(pos)
             for line in f.read().splitlines():
-                m = re.search(r"(step \d+): (\{.*)", line)
+                m = re.search(r"(step \d+|seed): (\{.*)", line)
                 if m:
                     try:
                         r = json.loads(m.group(2))
