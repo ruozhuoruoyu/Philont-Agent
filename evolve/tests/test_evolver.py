@@ -344,12 +344,13 @@ class RepairLoop(unittest.TestCase):
 
 
 class Preflight(unittest.TestCase):
-    def test_controls_are_quick_passes_and_real_failures(self):
+    def test_controls_are_stable_across_runs(self):
         from evolve.evolver import loop
-        rows = {"a": {"success": True, "sec": 300}, "b": {"success": True, "sec": 100}, "c": {"success": False, "sec": 5, "steps": 0},
-                "d": {"success": False, "sec": 200, "steps": 20}, "e": {"success": False, "sec": 90, "steps": 9},
-                "f": {"success": True, "sec": 150}, "g": {"success": True, "sec": 900}}
-        self.assertEqual(loop.pick_controls(rows), (["b", "f", "a"], ["e", "d"]))
+        P = lambda sec: {"success": True, "sec": sec}  # noqa: E731
+        F = lambda sec, steps=10: {"success": False, "sec": sec, "steps": steps}  # noqa: E731
+        h = {"a": [P(300)] * 4, "b": [P(100)] * 4, "flaky": [F(50), P(60), F(50), F(50)], "few": [F(10)] * 2,
+             "d": [F(200)] * 4, "e": [F(90)] * 4, "crash": [F(5, 0)] * 4, "f": [P(150)] * 4}
+        self.assertEqual(loop.pick_controls(h), (["b", "f", "a"], ["e", "d"]))
 
     def test_judgement(self):
         from evolve.evolver import loop

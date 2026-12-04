@@ -653,13 +653,31 @@ def supervised_step(a) -> None:
 PREFLIGHT_PASS, PREFLIGHT_FAIL = 3, 2
 
 
-def pick_controls(rows: dict, n_pass: int = PREFLIGHT_PASS, n_fail: int = PREFLIGHT_FAIL) -> tuple[list[str], list[str]]:
-    """Positive controls: the parent's quickest passes; negative controls: its quickest real failures (the agent ran
-    and the checker said no), both from the parent's own evolve-pool run."""
-    ok = sorted((r.get("sec") or 1e9, t) for t, r in rows.items() if r.get("success"))
-    bad = sorted((r.get("sec") or 1e9, t) for t, r in rows.items()
-                 if not r.get("success") and not r.get("error") and (r.get("steps") or 0) > 0 and (r.get("sec") or 0) >= 60)
+def pick_controls(history: dict[str, list[dict]], n_pass: int = PREFLIGHT_PASS, n_fail: int = PREFLIGHT_FAIL,
+                  min_runs: int = 4) -> tuple[list[str], list[str]]:
+    """Controls stable across every recorded screen run (the parent's and its children's): positives passed every
+    time (quickest first), negatives failed every time with the agent really running. 12-04: picking from one run
+    gave negatives that passed on the rerun (flaky) and a false "lenient grader" alarm."""
+    stable = {t: v for t, v in history.items() if len(v) >= min_runs}
+    ok = sorted((sum(r.get("sec") or 0 for r in v) / len(v), t) for t, v in stable.items() if all(r.get("success") for r in v))
+    bad = sorted((sum(r.get("sec") or 0 for r in v) / len(v), t) for t, v in stable.items()
+                 if all(not r.get("success") and (r.get("steps") or 0) > 0 for r in v))
     return [t for _, t in ok[:n_pass]], [t for _, t in bad[:n_fail]]
+
+
+def screen_history() -> dict[str, list[dict]]:
+    import glob
+    by: dict[str, list[dict]] = {}
+    for f in glob.glob(os.path.join(HOME, "runs", "*screen*", "**", "rows.jsonl"), recursive=True):
+        with open(f) as fh:
+            for line in fh:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if not r.get("error"):
+                    by.setdefault(r["task_id"], []).append(r)
+    return by
 
 
 def judge_preflight(results: list[dict], pos: list[str], neg: list[str]) -> tuple[bool, str]:
@@ -687,8 +705,7 @@ def cmd_preflight(_a) -> None:
     if broken:
         sys.exit(f"preflight: host fault: {broken}")
     s = load_state()
-    rows = open_rows(s["parent_runs"]["evolve"])
-    pos, neg = pick_controls(rows)
+    pos, neg = pick_controls(screen_history())
     stamp = time.strftime("%m%d-%H%M%S")
     base = os.path.join(HOME, "preflight", stamp)
     ws = os.path.join(base, "ws")
