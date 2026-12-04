@@ -34,7 +34,7 @@ import urllib.request
 HOME = os.environ.get("PHILONT_EVOLVE_HOME", "/root/yexz/dev/philont-evolve")
 SEALED = os.environ.get("PHILONT_EVOLVE_SEALED", "/root/yexz/dev/philont-evolve-sealed")
 NOTIFY_ENV = os.environ.get("PHILONT_NOTIFY_ENV", "/root/yexz/dev/ops/notify.env")
-UNIT_PREFIX = "rsi-steps"
+UNIT_PREFIX = ("rsi-steps", "rsi-seed")
 REPEAT_SEC = 2 * 3600
 STALL_SEC = 45 * 60
 LONG_STEP_SEC = 6 * 3600
