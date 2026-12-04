@@ -650,6 +650,71 @@ def supervised_step(a) -> None:
         print(json.dumps(stop, ensure_ascii=False))
 
 
+def cmd_seed(a) -> None:
+    """A hand-written candidate through the proposer's gates (owner 2026-12-04, ceiling check: HSI arXiv 2608.08466
+    found zero evolution gain past the backbone's ceiling with our backbone). Same surface, support, build,
+    controller verification, screen and sealed sequential test as a step; differences, all recorded: supervisor
+    blocks do not apply (the seed targets the blocked mechanism on purpose), the review is recorded but advisory,
+    and with --through the sealed test runs even after a failed screen, because the question is what the sealed
+    pool says. Acceptance still waits for `loop.py approve`."""
+    broken = sandbox.host_problem()
+    if broken:
+        sys.exit(f"host not fit to run a seed: {broken}")
+    s = load_state()
+    surface = load_surface()
+    arch = Archive(os.path.join(HOME, "archive.jsonl"))
+    pid, pov, runs = s["parent"]["id"], s["parent"]["overrides"], s["parent_runs"]
+    evolve_dir = os.path.join(HOME, "runs", runs["evolve"])
+    evolve_rows = open_rows(runs["evolve"])
+    failed = {t for t, r in evolve_rows.items() if not r.get("success")}
+    ws = os.path.abspath(a.ws)
+    prop = {"kind": "patch", "hypothesis": a.hypothesis, "predicted": a.predicted, "support_tasks": a.support,
+            "test_changes": a.test_changes, "protocol": "fresh"}
+    candidate = {"kind": "patch", "diff": proposer.repo_diff(ws), "protocol": "fresh", "test_changes": a.test_changes}
+    prop["diff"] = candidate["diff"]
+    cid = arch.add(candidate, pid, a.hypothesis, a.predicted)
+    arch.update(cid, seeded_by="owner-approved hand-written candidate (ceiling check)")
+    stamp = time.strftime("%m%d-%H%M%S")
+    try_root = os.path.join(HOME, "try", f"seed-{stamp}")
+    os.makedirs(try_root, exist_ok=True)
+    parent_env = os.path.join(try_root, "parent.env")
+    sys.path.insert(0, os.path.dirname(EVALUATE))
+    import evaluate  # noqa: E402
+    evaluate.merge_env(s["base_env"], pov, parent_env)
+    if sandbox.available():
+        sandbox.chown_tree(ws)
+    unblocked = {**s, "supervisor_blocks": {}}
+    gate, why, child_dir, built, verified, vr = _pre_review(unblocked, cid, candidate, prop, surface, failed, ws, parent_env, try_root)
+    if gate is not None and gate != "verify":
+        arch.record_gate(cid, gate, False, why)
+        print(json.dumps({"result": "rejected", "id": cid, "gate": gate, "why": why, "seed": True}))
+        return
+    unit = unit_of(surface, candidate)
+    rv = review.review(prop, unit, proposer.failure_digest(evolve_dir, max_tasks=10**6), s["base_env"], verified=verified)
+    arch.record_gate(cid, "review", rv["verdict"] == "supported",
+                     f"advisory for a seed: {rv['verdict']} ({rv['tasks_supporting']} tasks): {rv.get('reason', '')}", info=True)
+    child_ov = {**pov, **env_overrides(candidate, surface)}
+    evaluate_run(s, f"{cid}-screen", "screen", 1, child_ov, child_dir)
+    pr = stats.paired(open_rows(runs["screen"]), open_rows(f"{cid}-screen"))
+    screen_ok = pr.losses - pr.wins <= 2
+    arch.record_gate(cid, "screen", screen_ok, f"{pr.wins}:{pr.losses} on {pr.n} tasks ({pr.delta_pts:+.1f} pts, fresh)")
+    if not screen_ok and not a.through:
+        print(json.dumps({"result": "rejected", "id": cid, "gate": "screen", "seed": True}))
+        return
+    spent = sealed_budget_check(s)
+    if spent:
+        print(json.dumps({"result": "stopped", "id": cid, "gate": "sealed", "why": spent, "seed": True}))
+        sys.exit(3)
+    d = sealed_sequential(s, f"{cid}-sealed", child_ov, child_dir)
+    sealed_budget_spend(s)
+    arch.record_gate(cid, "sealed", d["accept"], "fresh: " + "; ".join(d["reasons"]))
+    if d["accept"] and screen_ok:
+        arch.set_status(cid, "accepted-pending-owner", overrides=child_ov, protocol="fresh",
+                        runs={"screen": f"{cid}-screen", "sealed": [f"{cid}-sealed"]}, base_dir=child_dir)
+    print(json.dumps({"result": "accepted-pending-owner" if d["accept"] and screen_ok else "rejected", "id": cid,
+                      "gate": "sealed", "why": d["reasons"], "screen": f"{pr.wins}:{pr.losses}", "seed": True}))
+
+
 PREFLIGHT_PASS, PREFLIGHT_FAIL = 3, 2
 
 
@@ -743,6 +808,13 @@ def main() -> None:
     i.add_argument("--slices", type=int, default=4)
     sub.add_parser("baseline")
     sub.add_parser("preflight")
+    sd = sub.add_parser("seed")
+    sd.add_argument("--ws", required=True, help="workspace whose repo/ holds the hand-written change")
+    sd.add_argument("--hypothesis", required=True)
+    sd.add_argument("--predicted", default="")
+    sd.add_argument("--support", nargs="+", required=True, help="cited failed evolve-pool tasks")
+    sd.add_argument("--test-changes", default="")
+    sd.add_argument("--through", action="store_true", help="run the sealed test even after a failed screen")
     st = sub.add_parser("step")
     st.add_argument("--dry-run", action="store_true")
     ap_ = sub.add_parser("approve")
@@ -751,7 +823,7 @@ def main() -> None:
     if a.cmd == "step":
         return supervised_step(a)
     {"init": cmd_init, "baseline": cmd_baseline, "step": cmd_step, "approve": cmd_approve,
-     "preflight": cmd_preflight}[a.cmd](a)
+     "preflight": cmd_preflight, "seed": cmd_seed}[a.cmd](a)
 
 
 if __name__ == "__main__":
