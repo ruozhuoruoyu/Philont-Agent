@@ -336,7 +336,7 @@ class ContemporaneousControl(unittest.TestCase):
 class ResumeSealed(unittest.TestCase):
     """A step killed after its screen passed resumes at the sealed test, under a new run name, once."""
 
-    def _run(self, gates, status="proposed", parent="root"):
+    def _run(self, gates, status="proposed", parent="root", retest=False):
         from types import SimpleNamespace
         from evolve.evolver import loop
         home = tempfile.mkdtemp()
@@ -352,7 +352,7 @@ class ResumeSealed(unittest.TestCase):
             loop.save_state = lambda s: None
             loop.sandbox.host_problem = lambda: ""
             loop.sealed_sequential = lambda s, name, ov, d: seen.update(name=name, ov=ov, dir=d) or {"accept": False, "reasons": ["r"]}
-            loop.cmd_resume_sealed(SimpleNamespace(cid="c1"))
+            loop.cmd_resume_sealed(SimpleNamespace(cid="c1", retest=retest))
         finally:
             (loop.HOME, loop.load_state, loop.load_surface, loop.sealed_sequential, loop.save_state,
              loop.sandbox.host_problem) = orig
@@ -373,6 +373,14 @@ class ResumeSealed(unittest.TestCase):
                 self._run(gates, status)
         with self.assertRaises(SystemExit):
             self._run([{"gate": "screen", "passed": True}], parent="c-other")
+
+    def test_retest_voids_only_a_sealed_rejection(self):
+        seen, state, row, _ = self._run([{"gate": "screen", "passed": True}, {"gate": "sealed", "passed": False}],
+                                        "rejected:sealed", retest=True)
+        self.assertTrue(seen["name"].startswith("c1-sealed-r"))
+        self.assertTrue(any(g["gate"] == "resume" and "retest" in g["detail"] for g in row["gates"]))
+        with self.assertRaises(SystemExit):
+            self._run([{"gate": "screen", "passed": False}], "rejected:screen", retest=True)
 
 
 class RepairLoop(unittest.TestCase):

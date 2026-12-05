@@ -763,7 +763,13 @@ def cmd_resume_sealed(a) -> None:
     gates = [g for g in row.get("gates", []) if not g.get("info")]
     if row.get("parent") != s["parent"]["id"]:
         sys.exit(f"{a.cid} was proposed on parent {row.get('parent')}, the parent is now {s['parent']['id']}")
-    if any(g["gate"] == "sealed" for g in gates) or str(row.get("status", "")).startswith(("rejected", "accepted")):
+    if getattr(a, "retest", False):
+        # A sealed decision made under a broken evaluator (ef44d42: concurrent runs graded on each other's state)
+        # is void; the candidate is tested again. Only a rejection at the sealed gate can be retested.
+        if row.get("status") != "rejected:sealed" or not gates or gates[-1]["gate"] != "sealed":
+            sys.exit(f"{a.cid}: --retest needs a candidate rejected at the sealed gate (status {row.get('status')})")
+        gates = gates[:-1]
+    elif any(g["gate"] == "sealed" for g in gates) or str(row.get("status", "")).startswith(("rejected", "accepted")):
         sys.exit(f"{a.cid} already has a decision ({row.get('status')})")
     if not gates or gates[-1]["gate"] != "screen" or not gates[-1]["passed"]:
         sys.exit(f"{a.cid}: the last gate is not a passed screen, nothing to resume")
@@ -781,7 +787,9 @@ def cmd_resume_sealed(a) -> None:
     # never mixed into the new test, whatever slicing they were run with.
     name = f"{a.cid}-sealed-r{time.strftime('%d%H%M')}"
     child_ov = {**s["parent"]["overrides"], **env_overrides(candidate, surface)}
-    arch.record_gate(a.cid, "resume", True, f"sealed test restarted as {name} after the step was interrupted", info=True)
+    arch.record_gate(a.cid, "resume", True, f"sealed test restarted as {name} " + (
+        "(retest: the earlier sealed decision was made under the experiment-name collision, void)"
+        if getattr(a, "retest", False) else "after the step was interrupted"), info=True)
     d = sealed_sequential(s, name, child_ov, child_dir)
     sealed_budget_spend(s)
     arch.record_gate(a.cid, "sealed", d["accept"], "fresh: " + "; ".join(d["reasons"]))
@@ -900,6 +908,7 @@ def main() -> None:
     ap_.add_argument("cid")
     rs = sub.add_parser("resume-sealed")
     rs.add_argument("cid")
+    rs.add_argument("--retest", action="store_true", help="void a sealed rejection made under a broken evaluator and test again")
     a = ap.parse_args()
     if a.cmd == "step":
         return supervised_step(a)
