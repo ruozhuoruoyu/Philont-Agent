@@ -414,3 +414,47 @@ class Preflight(unittest.TestCase):
         self.assertFalse(loop.judge_preflight([good("a", 1), good("b", 0), good("c", 0), good("d", 0), good("e", 0)], pos, neg)[0])
         ok, why = loop.judge_preflight([good("a", 1), good("b", 1), good("c", 1), good("d", 1), good("e", 1)], pos, neg)
         self.assertIn("lenient", why)
+
+
+class ExperimentNames(unittest.TestCase):
+    """2026-12-05: every run graded under AppWorld experiment 'sliceN', so concurrent runs of one task (child and
+    control, 4 seeds each) wrote one dbs directory and the grader read whichever had saved last."""
+
+    def setUp(self):
+        import sys
+        sys.path.insert(0, os.path.join(REPO, "evolve", "evaluators", "appworld"))
+        import expname
+        self.x = expname
+
+    def test_names_differ_across_runs_seeds_and_arms(self):
+        names = {self.x.experiment_name(f"/h/runs/{run}/seed{k}/slice0")
+                 for run in ("c1-sealed", "c1-sealed-ctl") for k in range(4)}
+        self.assertEqual(len(names), 8)
+        self.assertEqual(self.x.experiment_name("/h/runs/c1-sealed/seed0/slice0"),
+                         self.x.experiment_name("/h/runs/c1-sealed/seed0/slice0/"), "stable for one slice directory")
+        self.assertTrue(self.x.experiment_name("/h/runs/c1-sealed/seed0/slice0").startswith("c1-sealed.seed0.slice0."))
+
+    def test_a_second_live_run_cannot_take_the_same_name(self):
+        root = tempfile.mkdtemp()
+        held = self.x.lock_experiment(root, "e1")
+        with self.assertRaises(RuntimeError):
+            self.x.lock_experiment(root, "e1")
+        held.close()
+        self.x.lock_experiment(root, "e1").close()  # free again once the first run is gone
+
+
+class SeedPrecheck(unittest.TestCase):
+    """A queued seed runs the seconds-long gates at once (12-05: one died at the surface gate after waiting ~8 h)."""
+
+    def test_surface_and_support_run_before_queueing(self):
+        from evolve.evolver import loop
+        surf = load_surface()
+        ok_diff = diff_for("server/src/plan_execute_loop.ts")
+        bad_diff = ok_diff + "\n+    classifyCall: () => ({ capability: 'execute' }),"
+        prop = {"support_tasks": ["t1", "t2"]}
+        self.assertEqual(loop.seed_precheck({"kind": "patch", "diff": ok_diff}, prop, surf, {"t1", "t2"})["result"], "precheck-ok")
+        r = loop.seed_precheck({"kind": "patch", "diff": bad_diff}, prop, surf, {"t1", "t2"})
+        self.assertEqual((r["result"], r["gate"]), ("precheck-failed", "surface"))
+        r = loop.seed_precheck({"kind": "patch", "diff": ok_diff}, prop, surf, {"t1"})
+        self.assertEqual((r["result"], r["gate"]), ("precheck-failed", "support"))
+        self.assertEqual(loop.seed_precheck({"kind": "patch", "diff": ""}, prop, surf, set())["gate"], "surface")

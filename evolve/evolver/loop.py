@@ -665,6 +665,20 @@ def supervised_step(a) -> None:
         print(json.dumps(stop, ensure_ascii=False))
 
 
+def seed_precheck(candidate: dict, prop: dict, surface: dict, failed: set[str]) -> dict:
+    """The seconds-long gates of a seed (surface, support), run when it is queued instead of hours later when its
+    turn comes. 2026-12-05: a seed waited ~8 h behind a step, then died at the surface gate on one test line."""
+    if not candidate.get("diff"):
+        return {"result": "precheck-failed", "gate": "surface", "why": "no edit in the working copy"}
+    v = check_candidate(candidate, surface)
+    if not v.ok:
+        return {"result": "precheck-failed", "gate": "surface", "why": v.reason}
+    ok, why = proposer.support_check(prop, failed)
+    if not ok:
+        return {"result": "precheck-failed", "gate": "support", "why": why}
+    return {"result": "precheck-ok", "why": f"{v.reason}; {why}"}
+
+
 def cmd_seed(a) -> None:
     """A hand-written candidate through the proposer's gates (owner 2026-12-04, ceiling check: HSI arXiv 2608.08466
     found zero evolution gain past the backbone's ceiling with our backbone). Same surface, support, build,
@@ -687,6 +701,9 @@ def cmd_seed(a) -> None:
             "test_changes": a.test_changes, "protocol": "fresh"}
     candidate = {"kind": "patch", "diff": proposer.repo_diff(ws), "protocol": "fresh", "test_changes": a.test_changes}
     prop["diff"] = candidate["diff"]
+    if a.check_only:
+        print(json.dumps(seed_precheck(candidate, prop, surface, failed)))
+        return
     cid = arch.add(candidate, pid, a.hypothesis, a.predicted)
     arch.update(cid, seeded_by="owner-approved hand-written candidate (ceiling check)")
     stamp = time.strftime("%m%d-%H%M%S")
@@ -876,6 +893,7 @@ def main() -> None:
     sd.add_argument("--support", nargs="+", required=True, help="cited failed evolve-pool tasks")
     sd.add_argument("--test-changes", default="")
     sd.add_argument("--through", action="store_true", help="run the sealed test even after a failed screen")
+    sd.add_argument("--check-only", action="store_true", help="run only the quick gates (surface, support) and exit")
     st = sub.add_parser("step")
     st.add_argument("--dry-run", action="store_true")
     ap_ = sub.add_parser("approve")

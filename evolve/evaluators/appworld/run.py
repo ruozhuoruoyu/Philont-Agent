@@ -4,8 +4,8 @@ Each task: load it in a private aw_server, run one philont headless session with
 AppWorld through `aw`, then score it with the unit-test checker (token-gated; never visible to the agent).
 Memory: `fresh` (a new store per task, the leaderboard protocol), `shared` (one store for the slice, learning
 online across tasks), or `frozen:<path>` (that store copied over before every task: evolve-then-freeze).
-Resumes from rows.jsonl. Ported from philosophers exp 116 run_aw.py; the task prompt is byte-identical so
-numbers stay comparable with exp 137.
+Resumes from rows.jsonl. Ported from philosophers exp 116 run_aw.py. Each slice grades under its own AppWorld
+experiment name (expname.py), and AppWorld's execution log is copied to tasks/<id>/appworld/logs.
 
 Env: APPWORLD_ROOT (AppWorld data dir), APPWORLD_PY (python with appworld installed).
 """
@@ -23,6 +23,8 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.abspath(os.path.join(HERE, "..", "..", "..")))
 from evolve.evolver import sandbox  # noqa: E402
+sys.path.insert(0, HERE)
+from expname import experiment_name, lock_experiment  # noqa: E402
 APPWORLD_ROOT = os.environ["APPWORLD_ROOT"]
 APPWORLD_PY = os.environ["APPWORLD_PY"]
 
@@ -50,6 +52,14 @@ SANDBOXED = sandbox.available()
 if sandbox.host_problem():  # a run on a broken host scores the host, not the candidate
     sys.exit(f"run.py: host not fit: {sandbox.host_problem()}")
 TOKEN = secrets.token_hex(16)
+# One experiment name per slice directory, held under a lock (expname.py: concurrent runs used to share "sliceN"
+# and the grader read whichever run had saved last).
+EXP = experiment_name(A.out)
+EXP_OUTPUTS = os.path.join(APPWORLD_ROOT, "experiments", "outputs")
+try:
+    EXP_LOCK = lock_experiment(EXP_OUTPUTS, EXP)
+except RuntimeError as e:
+    sys.exit(f"run.py: {e}")
 PHILONT_SERVER = os.path.join(A.philont_dir, "server")
 
 # From philosophers/experiments/116-appworld/run_aw.py (exp 137), with one correction (owner 2026-12-04, headroom
@@ -115,7 +125,7 @@ try:
         t0 = time.time()
         row = {"task_id": tid, "pos": pos}
         try:
-            r = privileged("load", task_id=tid, experiment=os.path.basename(A.out))
+            r = privileged("load", task_id=tid, experiment=EXP)
             sup, instr = r["supervisor"], r["instruction"]
             tdir = os.path.join(A.out, "tasks", tid)
             ws = os.path.join(SANDBOX, "ws", tid)
@@ -154,7 +164,7 @@ try:
                     if os.path.exists(os.path.join(tdir, "result.json")) or "[env] .env loaded" in p.stdout:
                         break
                     if attempt == 1:
-                        privileged("load", task_id=tid, experiment=os.path.basename(A.out))
+                        privileged("load", task_id=tid, experiment=EXP)
                 else:
                     raise RuntimeError("agent did not start: " + (p.stderr or p.stdout)[-240:].replace("\n", " | "))
             else:
@@ -169,6 +179,12 @@ try:
             res_path = os.path.join(tdir, "result.json")
             res = json.load(open(res_path)) if os.path.exists(res_path) else {}
             ev = privileged("evaluate")
+            # AppWorld's own trace (code run, API calls) kept with this run's task directory. Not the checker's report:
+            # it spells out ground-truth values, and open-pool task directories are what the proposer reads.
+            for sub in ("logs",):
+                src = os.path.join(EXP_OUTPUTS, EXP, "tasks", tid, sub)
+                if os.path.isdir(src):
+                    shutil.copytree(src, os.path.join(tdir, "appworld", sub), dirs_exist_ok=True)
             st = call({"op": "state"})
             prefixes = [int(x) for x in PREFIX_RE.findall(log)]
             row.update({
@@ -178,6 +194,7 @@ try:
                 "prefix_chars": max(prefixes) if prefixes else None,
                 "state_verify": len(STATE_VERIFY_RE.findall(log)),
                 "rate_limited": log.count(" 429 "),
+                "experiment": EXP,
             })
         except Exception as e:
             row.update({"success": False, "error": str(e)[:300]})
